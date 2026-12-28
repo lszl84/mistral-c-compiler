@@ -26,7 +26,6 @@ Other modes:
 
 ```sh
 python3 -m pycc -E program.c          # preprocessed source
-python3 -m pycc --emit-c program.c    # optional intermediate C for debugging
 python3 -m pycc --frontend-only program.c
 python3 -m pycc -DDEBUG=1 -Iinclude program.c -c -o program.o
 ```
@@ -53,8 +52,8 @@ The pipeline is:
    object writer, including undefined symbols and `ARM64_RELOC_BRANCH26`
    relocations for external calls.  The standard linker performs the final link.
 
-`--emit-c` is retained only as an optional intermediate-C debugging view.  It
-is not the native compilation path.
+The native path emits Mach-O objects directly and does not use an intermediate
+C translation unit.
 
 ## Currently supported native subset
 
@@ -76,8 +75,7 @@ compiler.  It supports:
 The native backend still does **not** implement complete system-header parsing,
 32-bit `float`/`long double` semantics, calls with more than eight total
 arguments, every aggregate ABI case, or the full C/C23 grammar.  The broader C
-frontend can parse and check many more constructs, and `--emit-c` remains an
-optional intermediate-C debugging view.
+frontend can parse and check many more constructs.
 
 ## Building external cJSON
 

@@ -203,7 +203,8 @@ class Preprocessor:
         if path in self.include_stack:
             self.error(f"recursive include of '{path}'", 1)
         try:
-            source = open(path, encoding="utf-8").read()
+            with open(path, encoding="utf-8") as handle:
+                source = handle.read()
         except OSError as error:
             self.error(str(error), 1)
         child = Preprocessor(source, path, self.include_dirs)

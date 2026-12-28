@@ -9,7 +9,6 @@ import sys
 import tempfile
 
 from . import __version__
-from .codegen import generate
 from .checker import Checker
 from .errors import CompileError
 from .native import compile_native, linker_command
@@ -28,7 +27,6 @@ def make_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("-E", action="store_true", help="preprocess only")
     parser.add_argument("-S", action="store_true", help="generate assembly (not yet implemented by the native backend)")
     parser.add_argument("-c", action="store_true", help="write a pycc-generated object file")
-    parser.add_argument("--emit-c", action="store_true", help="write an intermediate C translation unit for debugging")
     parser.add_argument("--frontend-only", action="store_true", help="run preprocessing/parsing/checking without code generation")
     parser.add_argument("-I", action="append", default=[], metavar="DIR", help="include directory")
     parser.add_argument("-D", action="append", default=[], metavar="NAME[=VALUE]", help="define a preprocessor macro")
@@ -84,13 +82,6 @@ def main(argv: list[str] | None = None) -> int:
         parsed, program = frontend(source, filename, args.D, args.I,
                                    optimize_enabled=not args.O or args.O[-1] != "0")
         if args.frontend_only:
-            return 0
-        if args.emit_c:
-            generated = generate(program)
-            if args.output:
-                Path(args.output).write_text(generated, encoding="utf-8")
-            else:
-                sys.stdout.write(generated)
             return 0
         if args.S:
             raise CompileError("native assembly output is not implemented; use -c for an object file")

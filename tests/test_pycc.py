@@ -9,6 +9,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from pycc.preprocessor import preprocess
+from pycc.parser import Parser
+from pycc.checker import Checker
+from pycc.optimizer import optimize
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CJSON_DIR = Path(os.environ.get("CJSON_DIR", str(ROOT.parent / "cJSON")))
@@ -19,6 +24,11 @@ def pycc(*args: str, input_text: str | None = None) -> subprocess.CompletedProce
         [sys.executable, "-m", "pycc", *args], cwd=ROOT, input=input_text,
         text=True, capture_output=True,
     )
+
+
+def parse_source(source: str, filename: str = "<test>", defines=None):
+    parsed = preprocess(source, filename, defines=defines or [])
+    return Parser(parsed, filename).parse()
 
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("ld"),
@@ -91,6 +101,23 @@ class CJsonNativeTests(unittest.TestCase):
             self.assertIn("Sunday", run.stdout)
 
 
+@unittest.skipUnless(sys.platform == "darwin" and shutil.which("ld"),
+                     "requires the native arm64 backend and standard linker")
+class RoguelikeTests(unittest.TestCase):
+    def test_roguelike_compiles_and_combat_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / "roguelike"
+            result = pycc(str(ROOT / "tests/roguelike.c"), "-o", str(executable))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            run = subprocess.run([str(executable)], input="ddq", text=True,
+                                 capture_output=True, timeout=15)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("Event:", run.stdout)
+            self.assertIn("You hit goblin", run.stdout)
+            self.assertIn("The goblin hits you", run.stdout)
+            self.assertIn("The goblin is defeated", run.stdout)
+
+
 class CorpusFrontendTests(unittest.TestCase):
     def test_real_world_c_corpus_frontend(self):
         names = [
@@ -104,13 +131,16 @@ class CorpusFrontendTests(unittest.TestCase):
 
 
 class FrontendTests(unittest.TestCase):
-    def test_generated_declarator_precedence(self):
-        source = "int *a[3]; int (*b)[3]; int (*d[4])(double);\n"
-        result = pycc("-", "--emit-c", input_text=source)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("int *a[3];", result.stdout)
-        self.assertIn("int (*b)[3];", result.stdout)
-        self.assertIn("int (*d[4])(double);", result.stdout)
+    def test_declarator_precedence(self):
+        program = parse_source("int *a[3]; int (*b)[3]; int (*d[4])(double);\n")
+        types = [d.resolved_type for external in program.externals for d in external.declarators]
+        self.assertEqual(types[0].kind, "array")
+        self.assertEqual(types[0].element.kind, "pointer")
+        self.assertEqual(types[1].kind, "pointer")
+        self.assertEqual(types[1].element.kind, "array")
+        self.assertEqual(types[2].kind, "array")
+        self.assertEqual(types[2].element.kind, "pointer")
+        self.assertEqual(types[2].element.element.kind, "function")
 
     def test_undeclared_identifier_is_diagnostic(self):
         result = pycc("-", "--frontend-only", input_text="int main(void) { return missing; }\n")
@@ -122,34 +152,34 @@ class FrontendTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "local.h").write_text("typedef int myint;\n")
-            (root / "main.c").write_text(
-                '#include "local.h"\nint main(void) { myint x = 0; return x; }\n'
-            )
-            result = pycc(str(root / "main.c"), "--emit-c")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("typedef int myint;", result.stdout)
+            main = root / "main.c"
+            main.write_text('#include "local.h"\nint main(void) { myint x = 0; return x; }\n')
+            parsed = preprocess(main.read_text(), str(main))
+            compact = "".join(parsed.source.split())
+            self.assertIn("typedefintmyint;", compact)
+            Parser(parsed, str(main)).parse()
 
     def test_preprocessor_conditional_and_hex(self):
         source = "#if 0x1F == 31 && defined(FOO)\nint x = 1;\n#else\nint x = 0;\n#endif\n"
-        result = pycc("-D", "FOO=1", "-", "--emit-c", input_text=source)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("int x = 1;", result.stdout)
-        self.assertNotIn("int x = 0;", result.stdout)
+        parsed = preprocess(source, "<test>", defines=["FOO=1"])
+        compact = "".join(parsed.source.split())
+        self.assertIn("intx=1;", compact)
+        self.assertNotIn("intx=0;", compact)
 
     def test_multiple_declarators_share_one_specifier(self):
-        source = "struct S { int x; } a, b; int x, *y;\n"
-        result = pycc("-", "--emit-c", input_text=source)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("struct S { int x; } a,", result.stdout)
-        self.assertIn("int x,", result.stdout)
-        self.assertNotIn(", int *y", result.stdout)
+        program = parse_source("struct S { int x; } a, b; int x, *y;\n")
+        self.assertEqual(len(program.externals), 2)
+        self.assertEqual(len(program.externals[0].declarators), 2)
+        self.assertEqual(len(program.externals[1].declarators), 2)
+        self.assertEqual(program.externals[0].declarators[0].resolved_type.kind, "struct")
+        self.assertEqual(program.externals[1].declarators[1].resolved_type.kind, "pointer")
 
     def test_plain_and_signed_char_are_distinct(self):
-        result = pycc("-", "--emit-c", input_text="char a; signed char b; unsigned char c;\n")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("char a;", result.stdout)
-        self.assertIn("signed char b;", result.stdout)
-        self.assertIn("unsigned char c;", result.stdout)
+        program = parse_source("char a; signed char b; unsigned char c;\n")
+        types = [external.declarators[0].resolved_type for external in program.externals]
+        self.assertIsNone(types[0].signed)
+        self.assertTrue(types[1].signed)
+        self.assertFalse(types[2].signed)
 
     def test_unspecified_function_parameters(self):
         source = "int f(); int main(void) { return f(1, 2); } int f() { return 0; }\n"
@@ -157,14 +187,19 @@ class FrontendTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_file_scope_static_assert(self):
-        result = pycc("-", "--emit-c", input_text="_Static_assert(sizeof(int) >= 2, \"int\");\n")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("_Static_assert", result.stdout)
+        program = parse_source("_Static_assert(sizeof(int) >= 2, \"int\");\n")
+        self.assertEqual(program.externals[0].kind, "static_assert")
 
     def test_optimizer_preserves_overflow_sensitive_expression(self):
-        result = pycc("-", "--emit-c", input_text="int x = 0x7fffffff + 1;\n")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("0x7fffffff + 1", result.stdout)
+        parsed = preprocess("int x = 0x7fffffff + 1;\n", "<test>")
+        program = Parser(parsed, "<test>").parse()
+        checker = Checker(program, "<test>")
+        checker.check()
+        program.checker = checker
+        optimize(program)
+        initializer = program.externals[0].initializers[0].value
+        self.assertEqual(initializer.kind, "binary")
+        self.assertEqual(initializer.value, "+")
 
 
 if __name__ == "__main__":
