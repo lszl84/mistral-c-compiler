@@ -72,7 +72,7 @@ class MachOObject:
         data_relocations = sorted((r for r in self.data_relocations if r.section == "data"),
                                   key=lambda r: r.address)
         if not self.has_data:
-            code_offset = 208
+            code_offset = 232
             reloff = code_offset + len(self.code) if text_relocations else 0
             symoff = code_offset + len(self.code) + 8 * len(text_relocations)
             data_offset = 0
@@ -80,7 +80,7 @@ class MachOObject:
         else:
             # One segment contains both sections with continuous addresses,
             # matching normal Mach-O object layout and avoiding overlap.
-            code_offset = 288
+            code_offset = 312
             data_offset = code_offset + len(self.code)
             cursor = data_offset + len(self.data)
             reloff = cursor if text_relocations else 0
@@ -128,6 +128,7 @@ class MachOObject:
             code_offset, 2, reloff, len(text_relocations), 0x200 if text_relocations else 0,
             0, 0, 0,
         )
+        build_version = struct.pack("<IIIIII", 0x32, 24, 1, 0x000B0000, 0x000B0000, 0)
         if self.has_data:
             combined_segment = struct.pack(
                 "<II16sQQQQIIII", 0x19, 232, b"", 0, len(self.code) + len(self.data),
@@ -139,17 +140,17 @@ class MachOObject:
                 0x200 if data_relocations else 0, 0, 0, 0,
             )
             header = struct.pack(
-                "<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 1, 2, 256, 0, 0,
+                "<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 1, 3, 280, 0, 0,
             )
-            prefix = header + combined_segment + text_section + data_section
+            prefix = header + combined_segment + text_section + data_section + build_version
             symtab = struct.pack("<IIIIII", 0x2, 24, symoff, len(all_symbols), stroff, len(string_bytes))
             body = self.code + self.data + text_reloc_bytes + data_reloc_bytes
         else:
             header = struct.pack(
-                "<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 1, 2, 176, 0, 0,
+                "<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 1, 3, 200, 0, 0,
             )
             symtab = struct.pack("<IIIIII", 0x2, 24, symoff, len(all_symbols), stroff, len(string_bytes))
-            prefix = header + text_segment + text_section
+            prefix = header + text_segment + text_section + build_version
             body = self.code + text_reloc_bytes
 
         entries = []

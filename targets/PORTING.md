@@ -37,7 +37,8 @@ operators, doubles, aggregates, globals, and object generation. A pycc-generated
 
 ## cJSON — built and run successfully
 
-Source: `targets/cJSON` (DaveGamble/cJSON).
+Source: external `../cJSON` checkout (DaveGamble/cJSON), downloaded separately
+and not tracked by this repository.
 
 The following translation units compile to pycc-generated native objects:
 
@@ -52,7 +53,7 @@ Reproduce the build with:
 
 ```sh
 targets/build_cjson.sh
-targets/cJSON/build-pycc/cjson_test
+build/cjson/cjson_test
 ```
 
 The complete test suite passes with 20 tests, including an automated cJSON

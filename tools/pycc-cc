@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""GCC-like driver shim for using pycc with cJSON's Makefile.
+
+Compilation is performed by pycc. Linking is performed by the standard ld.
+No other C compiler is invoked.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from pycc.native import linker_command  # noqa: E402
+
+
+def run(command: list[str], cwd: Path) -> int:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    return subprocess.run(command, cwd=cwd, env=env).returncode
+
+
+def main(argv: list[str]) -> int:
+    if "-dumpversion" in argv or "-dumpfullversion" in argv:
+        print("12")
+        return 0
+
+    cwd = Path.cwd()
+    output: Path | None = None
+    compile_only = "-c" in argv
+    shared = "-shared" in argv
+    sources: list[Path] = []
+    objects: list[Path] = []
+    frontend_args: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "-o":
+            i += 1
+            if i >= len(argv):
+                print("pycc-cc: -o requires an argument", file=sys.stderr)
+                return 2
+            output = Path(argv[i])
+        elif arg == "-I" or arg == "-D":
+            if i + 1 < len(argv):
+                frontend_args.extend([arg, argv[i + 1]])
+                i += 1
+        elif arg.startswith("-I") or arg.startswith("-D"):
+            frontend_args.append(arg)
+        elif arg == "-std" and i + 1 < len(argv):
+            frontend_args.extend(["--std", argv[i + 1]])
+            i += 1
+        elif arg.startswith("-std="):
+            frontend_args.extend(["--std", arg.split("=", 1)[1]])
+        elif arg.endswith(".c"):
+            sources.append(Path(arg))
+        elif arg.endswith(".o"):
+            objects.append(Path(arg))
+        # Warning, optimization, PIC, linker, and library flags are accepted
+        # for Makefile compatibility. pycc/ld do not need them here.
+        i += 1
+
+    if compile_only:
+        if len(sources) != 1:
+            print("pycc-cc: expected one C source with -c", file=sys.stderr)
+            return 2
+        destination = output or Path(sources[0].name).with_suffix(".o")
+        return run([sys.executable, "-m", "pycc", str(sources[0]), "-c", "-o", str(destination),
+                    *frontend_args], cwd)
+
+    if output is None:
+        print("pycc-cc: linking requires -o", file=sys.stderr)
+        return 2
+
+    with tempfile.TemporaryDirectory(prefix="pycc-cc-") as directory:
+        temporary = Path(directory)
+        for index, source in enumerate(sources):
+            object_path = temporary / f"source_{index}.o"
+            result = run([sys.executable, "-m", "pycc", str(source), "-c", "-o", str(object_path),
+                          *frontend_args], cwd)
+            if result:
+                return result
+            objects.append(object_path)
+        if not objects:
+            print("pycc-cc: no input objects or C sources", file=sys.stderr)
+            return 2
+        command = linker_command(output, objects, entry=False)
+        if shared:
+            command.insert(1, "-dylib")
+        return run(command, cwd)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

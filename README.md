@@ -79,16 +79,24 @@ arguments, every aggregate ABI case, or the full C/C23 grammar.  The broader C
 frontend can parse and check many more constructs, and `--emit-c` remains an
 optional intermediate-C debugging view.
 
-## Building cJSON
+## Building external cJSON
+
+cJSON is **not tracked by this repository**. Download it outside the repository:
+
+```sh
+git clone --depth 1 https://github.com/DaveGamble/cJSON.git ../cJSON
+```
+
+Then build and run it with pycc and `ld`:
 
 ```sh
 targets/build_cjson.sh
-targets/cJSON/build-pycc/cjson_test
+build/cjson/cjson_test
 ```
 
-The script compiles `cJSON.c`, `cJSON_Utils.c`, and `test.c` with pycc and links
-the objects with `ld`.  The resulting test program returns zero and prints the
-cJSON demonstration JSON.
+The script downloads cJSON automatically if it is missing. Set `CJSON_DIR` to
+use another source location or `CJSON_BUILD_DIR` to change the output directory.
+The resulting test program returns zero and prints the cJSON demonstration JSON.
 
 ## Reference drafts
 

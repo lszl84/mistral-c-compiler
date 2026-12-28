@@ -2,6 +2,12 @@ __pycache__/
 *.pyc
 *.o
 *.s
+*.a
+*.dylib
 a.out
+hello
+cJSON_test
 .pytest_cache/
+/build/
+/targets/cJSON/
 targets/cJSON/build-pycc/

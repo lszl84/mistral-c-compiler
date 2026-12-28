@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import struct
 import subprocess
@@ -10,6 +11,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+CJSON_DIR = Path(os.environ.get("CJSON_DIR", str(ROOT.parent / "cJSON")))
 
 
 def pycc(*args: str, input_text: str | None = None) -> subprocess.CompletedProcess:
@@ -67,7 +69,7 @@ class NativeEndToEndTests(unittest.TestCase):
             self.assertEqual(output.read_bytes()[:4], struct.pack("<I", 0xFEEDFACF))
 
 
-@unittest.skipUnless(sys.platform == "darwin" and shutil.which("ld") and (ROOT / "targets/cJSON").is_dir(),
+@unittest.skipUnless(sys.platform == "darwin" and shutil.which("ld") and CJSON_DIR.is_dir(),
                      "requires the cJSON source, native arm64 backend, and standard linker")
 class CJsonNativeTests(unittest.TestCase):
     def test_cjson_objects_link_and_test_program_runs(self):
@@ -76,7 +78,7 @@ class CJsonNativeTests(unittest.TestCase):
             objects = []
             for name in ("cJSON.c", "cJSON_Utils.c", "test.c"):
                 output = Path(directory) / (name + ".o")
-                result = pycc(str(ROOT / "targets/cJSON" / name), "-c", "-o", str(output))
+                result = pycc(str(CJSON_DIR / name), "-c", "-o", str(output))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 objects.append(output)
             executable = Path(directory) / "cjson_test"
