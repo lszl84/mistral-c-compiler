@@ -427,6 +427,7 @@ class ScalarCompiler:
             for declarator, initializer in zip(declaration.declarators, declaration.initializers):
                 from .parser import decl_name
                 name = decl_name(declarator)
+                declarator.resolved_type = self.infer_array_size(declarator.resolved_type, initializer)
                 if "static" in declaration.spec.storage:
                     add_static(name, declarator.resolved_type, declaration, initializer, declarator)
                 else:
@@ -504,6 +505,31 @@ class ScalarCompiler:
                 offset, field_type = self.field_info(typ, field.name)
                 self.initialize_data_child(field_type, child, base + offset)
 
+    def infer_array_size(self, typ: Type | None, initializer) -> Type | None:
+        typ = self.resolve_type(typ)
+        if typ is None:
+            return None
+        typ = typ.copy()
+        if typ.kind == "array":
+            if typ.length is None and initializer is not None and initializer.children:
+                typ.length = Expr("constant", str(len(initializer.children)))
+            if typ.length is None and initializer is not None and initializer.value is not None and \
+                    initializer.value.kind == "string" and typ.element and typ.element.kind in {"char", "bool"}:
+                typ.length = Expr("constant", str(len(self.decode_string(initializer.value))))
+            if initializer is not None:
+                for child in initializer.children:
+                    self.infer_array_size(typ.element, child)
+        elif typ.kind in {"struct", "union"} and initializer is not None:
+            fields = typ.fields or []
+            for index, child in enumerate(initializer.children):
+                field = fields[index] if index < len(fields) else None
+                if child.designators and child.designators[0][0] == "field":
+                    name = child.designators[0][1]
+                    field = next((item for item in fields if item.name == name), None)
+                if field is not None:
+                    self.infer_array_size(field.type, child)
+        return typ
+
     def declare_global(self, declaration: Declaration) -> bool:
         from .parser import decl_name
         if "typedef" in declaration.spec.storage:
@@ -517,6 +543,8 @@ class ScalarCompiler:
                 if name:
                     self.external_declarations.add(name)
                 continue
+            typ = self.infer_array_size(typ, initializer)
+            declarator.resolved_type = typ
             if not name:
                 continue
             if "extern" in declaration.spec.storage:
@@ -1322,7 +1350,7 @@ class ScalarCompiler:
             self.emit_expr(context, child)
             pointer_type = self.resolve_type(child.extra.get("type"))
             element_type = self.resolve_type(pointer_type.element) if pointer_type and pointer_type.kind == "pointer" else None
-            if element_type is not None and element_type.kind in {"struct", "union", "array"}:
+            if element_type is not None and element_type.kind in {"struct", "union", "array", "function"}:
                 return
             self.emit_load_type(element_type)
             return
