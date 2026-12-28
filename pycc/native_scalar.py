@@ -1,0 +1,1550 @@
+"""Scalar arm64 code generation for pycc's native backend.
+
+This is intentionally a bounded backend, not a claim of full C support.  It
+handles integer/pointer scalar functions, stack locals, arithmetic, branches,
+and direct calls between pycc-generated functions.  Unsupported constructs fail
+with a source diagnostic rather than falling back to another compiler.
+"""
+from __future__ import annotations
+
+from typing import Iterable
+from dataclasses import dataclass
+import ast as python_ast
+import re
+import struct
+import hashlib
+
+from .ast import Declaration, Expr, FunctionDef, Init, Param, Program, Stmt, Type
+from .errors import CompileError, SourceLocation
+from .native import integer_value, load_immediate, u32
+from .native_object import MachOObject, ObjectSymbol, ObjectRelocation
+
+
+# Register numbers: x0..x30, sp/xzr = 31.
+SP = 31
+XZR = 31
+LR = 30
+
+
+def rr(base: int, rd: int, rn: int, rm: int) -> int:
+    return base | (rm << 16) | (rn << 5) | rd
+
+
+def ri(base: int, rd: int, rn: int, immediate: int) -> int:
+    return base | ((immediate & 0xFFF) << 10) | (rn << 5) | rd
+
+
+def mov_reg(rd: int, rm: int) -> int:
+    return rr(0xAA000000, rd, XZR, rm)
+
+
+def add_reg(rd: int, rn: int, rm: int) -> int:
+    return rr(0x8B000000, rd, rn, rm)
+
+
+def sub_reg(rd: int, rn: int, rm: int) -> int:
+    return rr(0xCB000000, rd, rn, rm)
+
+
+def mul_reg(rd: int, rn: int, rm: int) -> int:
+    # MUL is the MADD alias with XZR as the addend.
+    return rr(0x9B000000, rd, rn, rm) | (31 << 10)
+
+
+def and_reg(rd: int, rn: int, rm: int) -> int:
+    return rr(0x8A000000, rd, rn, rm)
+
+
+def or_reg(rd: int, rn: int, rm: int) -> int:
+    return rr(0xAA000000, rd, rn, rm)
+
+
+def eor_reg(rd: int, rn: int, rm: int) -> int:
+    return rr(0xCA000000, rd, rn, rm)
+
+
+def add_imm(rd: int, rn: int, immediate: int) -> int:
+    return ri(0x91000000, rd, rn, immediate)
+
+
+def sub_imm(rd: int, rn: int, immediate: int) -> int:
+    return ri(0xD1000000, rd, rn, immediate)
+
+
+def cmp_reg(rn: int, rm: int) -> int:
+    return rr(0xEB000000, 31, rn, rm)
+
+
+def fmov_d_from_x(rd: int, rm: int) -> int:
+    return 0x9E670000 | (rm << 5) | rd
+
+
+def fmov_x_from_d(rd: int, rn: int) -> int:
+    return 0x9E660000 | (rn << 5) | rd
+
+
+def scvtf_d_from_x(rd: int, rn: int) -> int:
+    return 0x9E620000 | (rn << 5) | rd
+
+
+def fcvtzs_x_from_d(rd: int, rn: int) -> int:
+    return 0x9E780000 | (rn << 5) | rd
+
+
+def fp_register(base: int, rd: int, rn: int, rm: int) -> int:
+    return base | (rm << 16) | (rn << 5) | rd
+
+
+def blr(register: int) -> int:
+    return 0xD63F0000 | (register << 5)
+
+
+def ldr(rt: int, rn: int, offset: int = 0) -> int:
+    if offset % 8:
+        raise ValueError("64-bit load offset must be aligned")
+    return 0xF9400000 | ((offset // 8) << 10) | (rn << 5) | rt
+
+
+def str_reg(rt: int, rn: int, offset: int = 0) -> int:
+    if offset % 8:
+        raise ValueError("64-bit store offset must be aligned")
+    return 0xF9000000 | ((offset // 8) << 10) | (rn << 5) | rt
+
+
+@dataclass
+class Branch:
+    kind: str
+    label: str
+    condition: int = 0
+    register: int = 0
+
+
+class CodeBuilder:
+    def __init__(self):
+        self.items: list[int | Branch] = []
+        self.labels: dict[str, int] = {}
+        self.counter = 0
+        self.relocations: list[ObjectRelocation] = []
+
+    def emit(self, instruction: int) -> None:
+        self.items.append(instruction)
+
+    def emit_many(self, instructions: Iterable[int]) -> None:
+        self.items.extend(instructions)
+
+    def label(self, name: str) -> None:
+        if name in self.labels:
+            raise ValueError(f"duplicate code label {name}")
+        self.labels[name] = len(self.items)
+
+    def new_label(self, prefix: str = "L") -> str:
+        self.counter += 1
+        return f"{prefix}_{self.counter}"
+
+    def branch(self, kind: str, label: str, condition: int = 0, register: int = 0) -> None:
+        self.items.append(Branch(kind, label, condition, register))
+
+    def address(self, kind: str, label: str, rd: int = 0, rn: int = 0) -> None:
+        self.items.append(Branch(kind, label, condition=rn, register=rd))
+
+    def build(self) -> tuple[bytes, dict[str, int]]:
+        offsets = {name: index * 4 for name, index in self.labels.items()}
+        words: list[int] = []
+        for index, item in enumerate(self.items):
+            if isinstance(item, int):
+                words.append(item)
+                continue
+            pc = index * 4
+            if item.kind == "adrp":
+                words.append(0x90000000 | item.register)
+                self.relocations.append(ObjectRelocation(pc, item.label, "page21"))
+                continue
+            if item.kind == "got_adrp":
+                words.append(0x90000000 | item.register)
+                self.relocations.append(ObjectRelocation(pc, item.label, "got_page21"))
+                continue
+            if item.kind == "got_load":
+                words.append(0xF9400000 | (item.condition << 5) | item.register)
+                self.relocations.append(ObjectRelocation(pc, item.label, "got_pageoff12"))
+                continue
+            if item.kind == "adr":
+                delta = offsets[item.label] - pc
+                words.append(0x10000000 | ((delta & 3) << 29) |
+                             (((delta >> 2) & 0x7FFFF) << 5) | item.register)
+                continue
+            if item.kind == "add_addr":
+                words.append(0x91000000 | (item.condition << 5) | item.register)
+                self.relocations.append(ObjectRelocation(pc, item.label, "pageoff12"))
+                continue
+            if item.kind == "bl_ext":
+                words.append(0x94000000)
+                self.relocations.append(ObjectRelocation(pc, item.label))
+                continue
+            delta = offsets[item.label] - pc
+            if item.kind in {"b", "bl"}:
+                opcode = 0x14000000 if item.kind == "b" else 0x94000000
+                words.append(opcode | ((delta >> 2) & 0x3FFFFFF))
+            elif item.kind == "cond":
+                words.append(0x54000000 | item.condition | (((delta >> 2) & 0x7FFFF) << 5))
+            elif item.kind in {"cbz", "cbnz"}:
+                opcode = 0xB4000000 if item.kind == "cbz" else 0xB5000000
+                words.append(opcode | item.register | (((delta >> 2) & 0x7FFFF) << 5))
+            else:
+                raise ValueError(item.kind)
+        return b"".join(u32(word) for word in words), offsets
+
+
+class FunctionContext:
+    def __init__(self, compiler: "ScalarCompiler", function: FunctionDef,
+                 slots: dict[str, int], frame_size: int,
+                 types: dict[str, Type] | None = None, local_bytes: int | None = None,
+                 static_symbols: dict[str, ObjectSymbol] | None = None):
+        self.compiler = compiler
+        self.function = function
+        self.slots = slots
+        self.types = types or {}
+        self.static_symbols = static_symbols or {}
+        self.symbol_slots: dict[int, int] = {}
+        self.symbol_types: dict[int, Type] = {}
+        self.symbol_static: dict[int, ObjectSymbol] = {}
+        self.reference_params: set[int] = set()
+        self.frame_size = frame_size
+        self.temp_base = self.compiler.align(local_bytes if local_bytes is not None else len(slots) * 8, 8)
+        self.temp_depth = 0
+        self.break_labels: list[str] = []
+        self.continue_labels: list[str] = []
+        self.switch_labels: list[dict[int, str]] = []
+
+    def alloc_temp(self, count: int = 1) -> int:
+        if self.temp_depth + count > 32:
+            self.compiler.error("native expression temporary limit exceeded", self.function)
+        result = self.temp_base + self.temp_depth * 8
+        self.temp_depth += count
+        return result
+
+    def release_temp(self, count: int = 1) -> None:
+        self.temp_depth -= count
+
+    def c_label(self, name: str) -> str:
+        return f"C_{self.function.name}_{name}"
+
+
+class ScalarCompiler:
+    def __init__(self, program: Program, filename: str = "<input>"):
+        self.program = program
+        self.filename = filename
+        self.builder = CodeBuilder()
+        self.functions: dict[str, FunctionDef] = {}
+        self.external_declarations: set[str] = set()
+        self.checker = getattr(program, "checker", None)
+        self.translation_id = hashlib.sha1(filename.encode("utf-8")).hexdigest()[:10]
+        self.data = bytearray()
+        self.data_symbols: list[ObjectSymbol] = []
+        self.data_relocations: list[ObjectRelocation] = []
+        self.global_symbols: dict[str, ObjectSymbol] = {}
+        self.global_types: dict[str, Type] = {}
+        self.string_symbols: dict[int, ObjectSymbol] = {}
+        self.string_counter = 0
+        self.integer_constants = {
+            "INT_MAX": (1 << 31) - 1, "INT_MIN": -(1 << 31),
+            "UINT_MAX": (1 << 32) - 1, "LONG_MAX": (1 << 63) - 1,
+            "LONG_MIN": -(1 << 63), "ULONG_MAX": (1 << 64) - 1,
+            "SIZE_MAX": (1 << 64) - 1, "CHAR_MAX": 127, "CHAR_MIN": -128,
+            "SCHAR_MAX": 127, "SCHAR_MIN": -128, "UCHAR_MAX": 255,
+            "SHRT_MAX": 32767, "SHRT_MIN": -32768, "USHRT_MAX": 65535,
+            "EOF": -1, "EXIT_SUCCESS": 0, "EXIT_FAILURE": 1,
+        }
+        self.double_constants = {
+            "DBL_MAX": float.fromhex("0x1.fffffffffffffp+1023"),
+            "DBL_MIN": float.fromhex("0x1.0p-1022"),
+            "DBL_EPSILON": float.fromhex("0x1.0p-52"),
+            "NAN": float("nan"), "INFINITY": float("inf"),
+        }
+
+    def error(self, message: str, node=None):
+        raise CompileError(message, SourceLocation(
+            self.filename, getattr(node, "line", 1), getattr(node, "column", 1)))
+
+    @staticmethod
+    def align(value: int, alignment: int) -> int:
+        return (value + alignment - 1) & ~(alignment - 1)
+
+    def scalar_type(self, typ: Type | None, node=None, allow_aggregate: bool = False) -> bool:
+        if typ is None:
+            return False
+        if typ.kind == "function":
+            return False
+        if not allow_aggregate and typ.kind in {"struct", "union", "array"}:
+            return False
+        return True
+
+    def resolve_type(self, typ: Type | None) -> Type | None:
+        if typ is None:
+            return None
+        if typ.kind == "typedef" and self.checker is not None:
+            resolved = self.checker.lookup_typedef(typ.typedef_name or typ.name or "")
+            if resolved is not None and resolved is not typ:
+                return self.resolve_type(resolved)
+        if typ.kind in {"struct", "union"} and typ.fields is None and typ.name and self.checker is not None:
+            tag = self.checker.lookup_tag(typ.name)
+            if tag is not None:
+                return tag
+        return typ
+
+    def type_alignment(self, typ: Type | None) -> int:
+        typ = self.resolve_type(typ)
+        if typ is None:
+            return 1
+        if typ.kind == "array":
+            return self.type_alignment(typ.element)
+        if typ.kind in {"struct", "union"}:
+            alignment = 1
+            for field in typ.fields or []:
+                alignment = max(alignment, self.type_alignment(field.type))
+            return alignment
+        return min(8, max(1, self.type_size(typ)))
+
+    def type_size(self, typ: Type | None) -> int:
+        typ = self.resolve_type(typ)
+        if typ is None:
+            return 8
+        if typ.kind in {"char", "bool"}:
+            return 1
+        if typ.kind == "short":
+            return 2
+        if typ.kind in {"int", "enum", "float"}:
+            return 4
+        if typ.kind == "array":
+            length = integer_value(typ.length) if typ.length is not None else 0
+            return (length or 0) * self.type_size(typ.element)
+        if typ.kind in {"struct", "union"}:
+            fields = typ.fields or []
+            if typ.kind == "union":
+                size = max((self.type_size(field.type) for field in fields), default=0)
+                alignment = self.type_alignment(typ)
+                return self.align(size, alignment)
+            offset = 0
+            alignment = 1
+            for field in fields:
+                field_alignment = self.type_alignment(field.type)
+                alignment = max(alignment, field_alignment)
+                offset = self.align(offset, field_alignment) + self.type_size(field.type)
+            return self.align(offset, alignment)
+        # pointers, long, double, functions, and other scalar slots
+        return 8
+
+    def collect_locals(self, function: FunctionDef) -> tuple[dict[str, int], dict[str, Type], int, dict[str, ObjectSymbol]]:
+        slots: dict[str, int] = {}
+        types: dict[str, Type] = {}
+        static_symbols: dict[str, ObjectSymbol] = {}
+        self.current_symbol_slots: dict[int, int] = {}
+        self.current_symbol_types: dict[int, Type] = {}
+        self.current_symbol_static: dict[int, ObjectSymbol] = {}
+        self.current_reference_params: set[int] = set()
+        offset = 0
+
+        def add(name: str | None, typ: Type | None, node=None, aggregate: bool = False) -> None:
+            nonlocal offset
+            if not name:
+                return
+            if not self.scalar_type(typ, node, allow_aggregate=aggregate):
+                self.error("native backend currently supports scalar parameters and aggregate locals only", node)
+            typ = self.resolve_type(typ)
+            aggregate = typ is not None and typ.kind in {"struct", "union", "array"}
+            alignment = self.type_alignment(typ) if aggregate else 8
+            offset = self.align(offset, alignment)
+            symbol = getattr(node, "symbol", None)
+            key = id(symbol) if symbol is not None else id(node)
+            self.current_symbol_slots[key] = offset
+            self.current_symbol_types[key] = typ
+            slots[name] = offset
+            types[name] = typ
+            offset += self.type_size(typ) if aggregate else 8
+
+        for index, param in enumerate(function.params):
+            if index >= 8 and param.name:
+                self.error("native backend currently supports at most eight integer/pointer parameters", param)
+            add(param.name, param.type, param, aggregate=True)
+            param_symbol = getattr(param, "symbol", None)
+            param_key = id(param_symbol) if param_symbol is not None else id(param)
+            if self.resolve_type(param.type).kind in {"struct", "union"}:
+                self.current_reference_params.add(param_key)
+
+        def add_static(name: str | None, typ: Type | None, declaration: Declaration,
+                       initializer=None, node=None) -> None:
+            if not name:
+                return
+            typ = self.resolve_type(typ)
+            size = self.type_size(typ)
+            data_offset = self.align(len(self.data), 8)
+            self.data.extend(b"\0" * (data_offset - len(self.data)))
+            self.data.extend(b"\0" * size)
+            self.data.extend(b"\0" * ((-size) % 8))
+            symbol = ObjectSymbol(f"_{function.name}_{name}_{self.translation_id}_{len(self.data_symbols)}", data_offset,
+                                  external=True, data=True)
+            self.data_symbols.append(symbol)
+            static_symbols[name] = symbol
+            types[name] = typ
+            symbol = getattr(node, "symbol", None)
+            key = id(symbol) if symbol is not None else id(node)
+            self.current_symbol_static[key] = static_symbols[name]
+            self.current_symbol_types[key] = typ
+            if initializer is not None:
+                self.initialize_data_child(typ, initializer, data_offset)
+
+        def walk_statement(statement: Stmt) -> None:
+            if statement.kind == "block":
+                for child in statement.children:
+                    if isinstance(child, Declaration):
+                        walk_declaration(child)
+                    else:
+                        walk_statement(child)
+            elif statement.kind == "for":
+                init = statement.children[0]
+                if isinstance(init, Declaration):
+                    walk_declaration(init)
+                walk_statement(statement.children[3])
+            elif statement.kind in {"if", "while"}:
+                walk_statement(statement.children[1])
+                if len(statement.children) > 2:
+                    walk_statement(statement.children[2])
+            elif statement.kind == "do":
+                walk_statement(statement.children[0])
+            elif statement.kind == "switch":
+                walk_statement(statement.children[1])
+            elif statement.kind in {"case", "default", "label"}:
+                if statement.children:
+                    walk_statement(statement.children[-1])
+
+        def walk_declaration(declaration: Declaration) -> None:
+            if "typedef" in declaration.spec.storage:
+                return
+            if "extern" in declaration.spec.storage:
+                self.error("native backend currently supports automatic and static locals only", declaration)
+            for declarator, initializer in zip(declaration.declarators, declaration.initializers):
+                from .parser import decl_name
+                name = decl_name(declarator)
+                if "static" in declaration.spec.storage:
+                    add_static(name, declarator.resolved_type, declaration, initializer, declarator)
+                else:
+                    add(name, declarator.resolved_type, declarator, aggregate=True)
+
+        walk_statement(function.body)
+        return slots, types, offset, static_symbols
+
+    def write_data_scalar(self, offset: int, typ: Type, value) -> None:
+        typ = self.resolve_type(typ)
+        size = self.type_size(typ)
+        if self.is_double_type(typ):
+            if not isinstance(value, float):
+                value = float(value)
+            data = struct.pack("<d", value)
+        else:
+            data = int(value).to_bytes(size, "little", signed=False)
+        self.data[offset:offset + size] = data
+
+    def initialize_data_child(self, typ: Type, child, base: int) -> None:
+        typ = self.resolve_type(typ)
+        if child.children:
+            if typ.kind in {"struct", "union", "array"}:
+                self.initialize_data_aggregate(typ, child, base)
+            elif child.children:
+                self.initialize_data_child(typ, child.children[0], base)
+            return
+        if child.value is None:
+            return
+        value = child.value
+        if value.kind == "name":
+            symbol = value.extra.get("symbol")
+            if (symbol is not None and symbol.kind == "function") or value.value in self.functions or value.value in self.external_declarations:
+                self.data_relocations.append(ObjectRelocation(base, "_" + value.value,
+                                                              "unsigned", "data"))
+                return
+        if typ.kind == "array" and typ.element and typ.element.kind in {"char", "bool"} and value.kind == "string":
+            data = self.decode_string(value)
+            self.data[base:base + len(data)] = data
+            return
+        if value.kind == "string":
+            string_symbol = self.emit_string(value)
+            self.data_relocations.append(ObjectRelocation(base, string_symbol.name,
+                                                          "unsigned", "data"))
+            return
+        if self.is_double_type(typ):
+            text = re.sub(r"[fFlL]+$", "", value.value)
+            try:
+                number = float.fromhex(text) if text.lower().startswith("0x") else float(text)
+                self.write_data_scalar(base, typ, number)
+                return
+            except (ValueError, OverflowError, AttributeError):
+                pass
+        number = self.native_integer(value)
+        if number is not None:
+            self.write_data_scalar(base, typ, number)
+
+    def initialize_data_aggregate(self, typ: Type, init, base: int) -> None:
+        typ = self.resolve_type(typ)
+        if typ.kind == "array":
+            element = typ.element
+            for index, child in enumerate(init.children):
+                self.initialize_data_child(element, child, base + index * self.type_size(element))
+            return
+        if typ.kind in {"struct", "union"}:
+            fields = typ.fields or []
+            for index, child in enumerate(init.children):
+                field = fields[index] if index < len(fields) else None
+                if child.designators:
+                    designator, name = child.designators[0]
+                    if designator == "field":
+                        field = next((item for item in fields if item.name == name), None)
+                if field is None:
+                    continue
+                offset, field_type = self.field_info(typ, field.name)
+                self.initialize_data_child(field_type, child, base + offset)
+
+    def declare_global(self, declaration: Declaration) -> bool:
+        from .parser import decl_name
+        if "typedef" in declaration.spec.storage:
+            return True
+        if not declaration.declarators:
+            return True
+        for declarator, initializer in zip(declaration.declarators, declaration.initializers):
+            name = decl_name(declarator)
+            typ = self.resolve_type(declarator.resolved_type)
+            if typ is not None and typ.kind == "function":
+                if name:
+                    self.external_declarations.add(name)
+                continue
+            if not name:
+                continue
+            if "extern" in declaration.spec.storage:
+                self.error("native backend does not yet support extern data declarations", declaration)
+            size = self.type_size(typ)
+            offset = self.align(len(self.data), 8)
+            self.data.extend(b"\0" * (offset - len(self.data)))
+            self.data.extend(b"\0" * size)
+            self.data.extend(b"\0" * ((-size) % 8))
+            symbol_name = "_" + name if "static" not in declaration.spec.storage else f"_{self.translation_id}_{name}"
+            symbol = ObjectSymbol(symbol_name, offset,
+                                  external=True, data=True)
+            self.data_symbols.append(symbol)
+            self.global_symbols[name] = symbol
+            self.global_types[name] = typ
+            if initializer is not None:
+                self.initialize_data_child(typ, initializer, offset)
+        return True
+
+    def compile(self, include_start: bool = False) -> bytes:
+        if self.program.includes:
+            # System declarations are supplied by the checker's built-in header
+            # environment; the native backend emits references to their symbols.
+            pass
+        for external in self.program.externals:
+            if isinstance(external, FunctionDef):
+                self.functions[external.name] = external
+                continue
+            if isinstance(external, Declaration):
+                from .parser import decl_name
+                if external.declarators and all(declarator.resolved_type and declarator.resolved_type.kind == "function"
+                       for declarator in external.declarators):
+                    for declarator in external.declarators:
+                        self.external_declarations.add(decl_name(declarator) or "")
+                    continue
+                if self.declare_global(external):
+                    continue
+            self.error("native backend currently requires function definitions and prototypes only", external)
+        if self.checker is not None:
+            for name, symbol in self.checker.scopes[0].items():
+                if symbol.kind == "function" and name not in self.functions:
+                    self.external_declarations.add(name)
+        if not self.functions:
+            self.error("native backend requires at least one function")
+        if include_start and "main" not in self.functions:
+            self.error("linking an executable requires a main function")
+
+        if include_start:
+            self.builder.label("start")
+            self.builder.branch("bl", "func_main")
+            self.builder.branch("bl_ext", "_exit")
+            self.builder.emit(0xD65F03C0)  # ret if exit unexpectedly returns
+
+        for function in self.functions.values():
+            self.emit_function(function)
+        code, offsets = self.builder.build()
+        symbols = []
+        if include_start:
+            symbols.append(ObjectSymbol("_start", offsets["start"], external=True))
+        for function in self.functions.values():
+            symbols.append(ObjectSymbol(
+                "_" + function.name, offsets["func_" + function.name],
+                external="static" not in function.spec.storage,
+            ))
+        return MachOObject(code, symbols, self.builder.relocations,
+                           data=bytes(self.data), data_symbols=self.data_symbols,
+                           data_relocations=self.data_relocations).write()
+
+    def emit_function(self, function: FunctionDef) -> None:
+        slots, local_types, local_bytes, static_symbols = self.collect_locals(function)
+        # Locals, temporary expression storage, saved LR, and alignment.
+        frame_size = self.align(local_bytes + 32 * 8 + 16, 16)
+        context = FunctionContext(self, function, slots, frame_size,
+                                  types=local_types, local_bytes=local_bytes,
+                                  static_symbols=static_symbols)
+        context.symbol_slots = self.current_symbol_slots
+        context.symbol_types = self.current_symbol_types
+        context.symbol_static = self.current_symbol_static
+        context.reference_params = self.current_reference_params
+        self.builder.label("func_" + function.name)
+        self.builder.emit(sub_imm(SP, SP, frame_size))
+        self.builder.emit(str_reg(LR, SP, frame_size - 8))
+        integer_argument = 0
+        double_argument = 0
+        for param in function.params:
+            if not param.name:
+                continue
+            param_type = self.resolve_type(param.type)
+            param_symbol = getattr(param, "symbol", None)
+            param_key = id(param_symbol) if param_symbol is not None else id(param)
+            param_slot = context.symbol_slots.get(param_key, slots[param.name])
+            if self.is_double_type(param_type):
+                if double_argument >= 8:
+                    self.error("native backend supports at most eight double parameters", param)
+                self.builder.emit(fmov_x_from_d(0, double_argument))
+                self.builder.emit(str_reg(0, SP, param_slot))
+                double_argument += 1
+            else:
+                if integer_argument >= 8:
+                    self.error("native backend supports at most eight integer parameters", param)
+                self.builder.emit(str_reg(integer_argument, SP, param_slot))
+                integer_argument += 1
+        self.emit_statement(context, function.body)
+        # Falling off a non-void function is undefined C behavior; returning zero
+        # is a deterministic backend choice for this subset.
+        self.builder.emit_many(load_immediate(0, 0))
+        self.emit_epilogue(context)
+
+    def emit_epilogue(self, context: FunctionContext) -> None:
+        self.builder.emit(ldr(LR, SP, context.frame_size - 8))
+        self.builder.emit(add_imm(SP, SP, context.frame_size))
+        self.builder.emit(0xD65F03C0)
+
+    def emit_statement(self, context: FunctionContext, statement: Stmt) -> None:
+        kind = statement.kind
+        b = self.builder
+        if kind == "empty":
+            return
+        if kind == "expr":
+            self.emit_expr(context, statement.children[0])
+            return
+        if kind == "block":
+            for child in statement.children:
+                if isinstance(child, Declaration):
+                    self.emit_declaration(context, child)
+                else:
+                    self.emit_statement(context, child)
+            return
+        if kind == "return":
+            if statement.children:
+                self.emit_expr(context, statement.children[0])
+                if self.is_double_type(context.function.return_type):
+                    b.emit(fmov_d_from_x(0, 0))
+            self.emit_epilogue(context)
+            return
+        if kind == "if":
+            otherwise = b.new_label("else")
+            end = b.new_label("endif")
+            self.emit_expr(context, statement.children[0])
+            b.branch("cbz", otherwise, register=0)
+            self.emit_statement(context, statement.children[1])
+            if len(statement.children) > 2:
+                b.branch("b", end)
+                b.label(otherwise)
+                self.emit_statement(context, statement.children[2])
+            else:
+                b.label(otherwise)
+            b.label(end)
+            return
+        if kind == "while":
+            start = b.new_label("while")
+            end = b.new_label("endwhile")
+            b.label(start)
+            context.continue_labels.append(start)
+            context.break_labels.append(end)
+            self.emit_expr(context, statement.children[0])
+            b.branch("cbz", end, register=0)
+            self.emit_statement(context, statement.children[1])
+            b.branch("b", start)
+            b.label(end)
+            context.continue_labels.pop()
+            context.break_labels.pop()
+            return
+        if kind == "do":
+            start = b.new_label("do")
+            continue_label = b.new_label("docontinue")
+            end = b.new_label("enddo")
+            b.label(start)
+            context.continue_labels.append(continue_label)
+            context.break_labels.append(end)
+            self.emit_statement(context, statement.children[0])
+            b.label(continue_label)
+            self.emit_expr(context, statement.children[1])
+            b.branch("cbnz", start, register=0)
+            b.label(end)
+            context.continue_labels.pop()
+            context.break_labels.pop()
+            return
+        if kind == "for":
+            init, condition, increment, body = statement.children
+            if isinstance(init, Declaration):
+                self.emit_declaration(context, init)
+            elif init is not None:
+                self.emit_expr(context, init)
+            start = b.new_label("for")
+            continue_label = b.new_label("forcontinue")
+            end = b.new_label("endfor")
+            b.label(start)
+            context.continue_labels.append(continue_label)
+            context.break_labels.append(end)
+            if condition is not None:
+                self.emit_expr(context, condition)
+                b.branch("cbz", end, register=0)
+            self.emit_statement(context, body)
+            b.label(continue_label)
+            if increment is not None:
+                self.emit_expr(context, increment)
+            b.branch("b", start)
+            b.label(end)
+            context.continue_labels.pop()
+            context.break_labels.pop()
+            return
+        if kind == "break":
+            if not context.break_labels:
+                self.error("break outside a native loop", statement)
+            b.branch("b", context.break_labels[-1])
+            return
+        if kind == "continue":
+            if not context.continue_labels:
+                self.error("continue outside a native loop", statement)
+            b.branch("b", context.continue_labels[-1])
+            return
+        if kind == "goto":
+            b.branch("b", context.c_label(statement.extra["label"]))
+            return
+        if kind == "label":
+            b.label(context.c_label(statement.extra["label"]))
+            self.emit_statement(context, statement.children[0])
+            return
+        if kind == "switch":
+            self.emit_switch(context, statement)
+            return
+        if kind in {"case", "default"}:
+            if not context.switch_labels or id(statement) not in context.switch_labels[-1]:
+                self.error("native switch label was not registered", statement)
+            b.label(context.switch_labels[-1][id(statement)])
+            child = statement.children[1] if kind == "case" else statement.children[0]
+            self.emit_statement(context, child)
+            return
+        self.error(f"native backend does not yet support statement '{kind}'", statement)
+
+    def emit_switch(self, context: FunctionContext, statement: Stmt) -> None:
+        nodes: list[Stmt] = []
+
+        def collect(node: Stmt) -> None:
+            if node.kind in {"case", "default"}:
+                nodes.append(node)
+                child = node.children[1] if node.kind == "case" else node.children[0]
+                if isinstance(child, Stmt) and child.kind in {"case", "default"}:
+                    collect(child)
+            elif node.kind == "block":
+                for child in node.children:
+                    if isinstance(child, Stmt):
+                        collect(child)
+
+        collect(statement.children[1])
+        b = self.builder
+        labels = {id(node): b.new_label("switch_case") for node in nodes}
+        end = b.new_label("endswitch")
+        temporary = context.alloc_temp()
+        self.emit_expr(context, statement.children[0])
+        b.emit(str_reg(0, SP, temporary))
+        for node in nodes:
+            if node.kind != "case":
+                continue
+            value = self.native_integer(node.children[0])
+            if value is None:
+                self.error("native switch cases currently require integer constant expressions", node)
+            b.emit(ldr(0, SP, temporary))
+            b.emit_many(load_immediate(1, value))
+            b.emit(cmp_reg(0, 1))
+            b.branch("cond", labels[id(node)], condition=0)
+        default = next((node for node in nodes if node.kind == "default"), None)
+        b.branch("b", labels[id(default)] if default is not None else end)
+        context.release_temp()
+        context.switch_labels.append(labels)
+        context.break_labels.append(end)
+        self.emit_statement(context, statement.children[1])
+        context.break_labels.pop()
+        context.switch_labels.pop()
+        b.label(end)
+
+    def emit_zero_memory(self, context: FunctionContext, address_temp: int, size: int) -> None:
+        b = self.builder
+        b.emit(ldr(0, SP, address_temp))
+        for offset in range(size):
+            b.emit(0x39000000 | (offset << 10) | 31)  # strb wzr, [x0, #offset]
+
+    def emit_aggregate_initializer(self, context: FunctionContext, typ: Type,
+                                   init, base_temp: int) -> None:
+        typ = self.resolve_type(typ)
+        b = self.builder
+        self.emit_zero_memory(context, base_temp, self.type_size(typ))
+        if typ.kind == "array":
+            element_type = typ.element
+            for index, child in enumerate(init.children):
+                child_offset = index * self.type_size(element_type)
+                if child.designators:
+                    designator, value = child.designators[0]
+                    if designator != "index":
+                        self.error("array initializer requires an index designator", child)
+                    index_value = self.native_integer(value)
+                    if index_value is None:
+                        self.error("native array designator must be constant", child)
+                    child_offset = index_value * self.type_size(element_type)
+                self.emit_initializer_child(context, element_type, child, base_temp, child_offset)
+            return
+        if typ.kind in {"struct", "union"}:
+            fields = typ.fields or []
+            for index, child in enumerate(init.children):
+                field = fields[index] if index < len(fields) else None
+                if child.designators:
+                    designator, value = child.designators[0]
+                    if designator != "field":
+                        self.error("struct initializer requires a field designator", child)
+                    field = next((item for item in fields if item.name == value), None)
+                    if field is None:
+                        self.error(f"unknown initializer field '{value}'", child)
+                if field is None:
+                    self.error("too many aggregate initializer elements", child)
+                child_offset, child_type = self.field_info(typ, field.name)
+                self.emit_initializer_child(context, child_type, child, base_temp, child_offset)
+            return
+        # Scalar brace initializer: use its first value.
+        if init.children:
+            self.emit_initializer_child(context, typ, init.children[0], base_temp, 0)
+
+    def emit_initializer_child(self, context: FunctionContext, typ: Type, child,
+                               base_temp: int, offset: int) -> None:
+        typ = self.resolve_type(typ)
+        b = self.builder
+        destination = context.alloc_temp()
+        b.emit(ldr(0, SP, base_temp))
+        if offset:
+            b.emit(add_imm(0, 0, offset))
+        b.emit(str_reg(0, SP, destination))
+        if child.children:
+            if typ.kind in {"struct", "union", "array"}:
+                self.emit_aggregate_initializer(context, typ, child, destination)
+            elif child.children:
+                self.emit_initializer_child(context, typ, child.children[0], destination, 0)
+        elif child.value is not None:
+            if typ.kind == "array" and typ.element and typ.element.kind in {"char", "bool"} and child.value.kind == "string":
+                data = self.decode_string(child.value)
+                for index, byte in enumerate(data[:self.type_size(typ)]):
+                    b.emit(ldr(0, SP, destination))
+                    b.emit_many(load_immediate(1, byte))
+                    b.emit(0x39000000 | (index << 10) | 1)  # strb w1, [x0, #index]
+            elif typ.kind in {"struct", "union", "array"}:
+                self.error("native aggregate initializer requires a nested initializer", child)
+            else:
+                value_temp = context.alloc_temp()
+                self.emit_expr(context, child.value)
+                b.emit(str_reg(0, SP, value_temp))
+                b.emit(ldr(1, SP, value_temp))
+                b.emit(ldr(0, SP, destination))
+                self.emit_store_type(typ)
+                context.release_temp()
+        context.release_temp()
+
+    def emit_declaration(self, context: FunctionContext, declaration: Declaration) -> None:
+        if "typedef" in declaration.spec.storage or "static" in declaration.spec.storage:
+            return
+        from .parser import decl_name
+        for declarator, initializer in zip(declaration.declarators, declaration.initializers):
+            name = decl_name(declarator)
+            symbol = getattr(declarator, "symbol", None)
+            key = id(symbol) if symbol is not None else None
+            slot = context.symbol_slots.get(key, context.slots.get(name))
+            if initializer is None or slot is None:
+                continue
+            typ = self.resolve_type(declarator.resolved_type)
+            if typ is not None and (typ.kind in {"struct", "union", "array"} or initializer.children or initializer.value is None):
+                destination = context.alloc_temp()
+                self.builder.emit(add_imm(0, SP, slot))
+                self.builder.emit(str_reg(0, SP, destination))
+                if typ.kind == "array" and typ.element and typ.element.kind in {"char", "bool"} and initializer.value is not None and initializer.value.kind == "string":
+                    self.emit_zero_memory(context, destination, self.type_size(typ))
+                    child = Init(initializer.value)
+                    self.emit_initializer_child(context, typ, child, destination, 0)
+                else:
+                    self.emit_aggregate_initializer(context, typ, initializer, destination)
+                context.release_temp()
+            else:
+                value_temp = context.alloc_temp()
+                self.emit_expr(context, initializer.value)
+                self.builder.emit(str_reg(0, SP, value_temp))
+                self.builder.emit(add_imm(0, SP, slot))
+                self.builder.emit(ldr(1, SP, value_temp))
+                self.emit_store_type(typ)
+                context.release_temp()
+
+    # ---- expression generation -----------------------------------------
+    def field_info(self, typ: Type | None, name: str) -> tuple[int, Type]:
+        typ = self.resolve_type(typ)
+        if typ is not None and typ.kind == "pointer":
+            typ = self.resolve_type(typ.element)
+        if typ is None or typ.kind not in {"struct", "union"}:
+            self.error(f"member '{name}' requires a struct or union")
+        offset = 0
+        for field in typ.fields or []:
+            field_alignment = self.type_alignment(field.type)
+            current = 0 if typ.kind == "union" else self.align(offset, field_alignment)
+            if field.name == name:
+                return current, field.type
+            if field.name == "<anonymous>":
+                try:
+                    nested_offset, nested_type = self.field_info(field.type, name)
+                    return current + nested_offset, nested_type
+                except CompileError:
+                    pass
+            offset = current + self.type_size(field.type)
+        self.error(f"no member named '{name}' in native aggregate")
+        raise AssertionError
+
+    def emit_lvalue_address(self, context: FunctionContext, expression: Expr) -> None:
+        kind = expression.kind
+        b = self.builder
+        if kind == "name":
+            symbol = expression.extra.get("symbol")
+            key = id(symbol) if symbol is not None else None
+            if key in context.reference_params:
+                b.emit(ldr(0, SP, context.symbol_slots[key]))
+                return
+            if key in context.symbol_slots:
+                b.emit(add_imm(0, SP, context.symbol_slots[key]))
+                return
+            if key in context.symbol_static:
+                self.emit_symbol_address(context.symbol_static[key])
+                return
+            if expression.value in context.slots:
+                b.emit(add_imm(0, SP, context.slots[expression.value]))
+                return
+            if expression.value in context.static_symbols:
+                self.emit_symbol_address(context.static_symbols[expression.value])
+                return
+            if expression.value in self.global_symbols:
+                self.emit_global_address(expression.value)
+                return
+            self.error(f"native backend cannot resolve lvalue '{expression.value}'", expression)
+        if kind == "unary" and expression.value == "*":
+            self.emit_expr(context, expression.children[0])
+            return
+        if kind == "member":
+            base = expression.children[0]
+            base_type = base.extra.get("type") or context.types.get(base.value)
+            if expression.extra.get("arrow"):
+                if base_type and base_type.kind == "array":
+                    self.emit_lvalue_address(context, base)
+                    base_type = base_type.element
+                else:
+                    self.emit_expr(context, base)
+                    if base_type and base_type.kind == "pointer":
+                        base_type = base_type.element
+            else:
+                self.emit_lvalue_address(context, base)
+            offset, _ = self.field_info(base_type, expression.value)
+            if offset:
+                b.emit(add_imm(0, 0, offset))
+            return
+        if kind == "subscript":
+            base, index = expression.children
+            base_type = base.extra.get("type") or context.types.get(base.value)
+            base_type = self.resolve_type(base_type)
+            if base_type is None:
+                self.error("native subscript has no base type", expression)
+            element = base_type.element if base_type.kind in {"array", "pointer"} else None
+            if element is None:
+                self.error("native subscript requires an array or pointer", expression)
+            if base_type.kind == "array":
+                self.emit_lvalue_address(context, base)
+            else:
+                self.emit_expr(context, base)
+            temporary = context.alloc_temp()
+            b.emit(str_reg(0, SP, temporary))
+            self.emit_expr(context, index)
+            b.emit(ldr(1, SP, temporary))
+            context.release_temp()
+            size = self.type_size(element)
+            if size != 1:
+                b.emit_many(load_immediate(2, size))
+                b.emit(mul_reg(0, 0, 2))
+            b.emit(add_reg(0, 1, 0))
+            return
+        self.error(f"native backend cannot form an address for '{kind}'", expression)
+
+    def emit_load_type(self, typ: Type | None) -> None:
+        typ = self.resolve_type(typ)
+        size = self.type_size(typ)
+        if size == 8:
+            self.builder.emit(ldr(0, 0))
+        elif size == 4:
+            # ldrsw for signed int, ldr w0 for unsigned int.
+            self.builder.emit(0xB9800000 if typ and typ.signed is not False else 0xB9400000)
+        elif size == 2:
+            self.builder.emit(0x79400000)  # ldrh w0, [x0]
+        elif size == 1:
+            self.builder.emit(0x39400000)  # ldrb w0, [x0]
+        else:
+            self.error("native backend cannot load aggregate value directly")
+
+    def emit_store_type(self, typ: Type | None) -> None:
+        typ = self.resolve_type(typ)
+        size = self.type_size(typ)
+        if size == 8:
+            self.builder.emit(str_reg(1, 0))
+        elif size == 4:
+            self.builder.emit(0xB9000001)  # str w1, [x0]
+        elif size == 2:
+            self.builder.emit(0x79000001)  # strh w1, [x0]
+        elif size == 1:
+            self.builder.emit(0x39000001)  # strb w1, [x0]
+        else:
+            self.error("native backend cannot store aggregate value directly")
+
+    def native_integer(self, expression: Expr):
+        value = integer_value(expression)
+        if value is not None:
+            return value
+        if expression.kind == "name":
+            symbol = expression.extra.get("symbol")
+            if symbol is not None and symbol.value is not None:
+                return symbol.value
+        if expression.kind == "cast":
+            return self.native_integer(expression.children[0])
+        return None
+
+    def is_double_type(self, typ: Type | None) -> bool:
+        typ = self.resolve_type(typ)
+        return typ is not None and typ.kind in {"double", "long_double"}
+
+    def is_double_expression(self, expression: Expr) -> bool:
+        if self.is_double_type(expression.extra.get("type")):
+            return True
+        return any(self.is_double_type(child.extra.get("type")) or
+                   (child.kind == "name" and child.value in self.double_constants)
+                   for child in expression.children)
+
+    def emit_double_binary(self, context: FunctionContext, expression: Expr) -> None:
+        op = expression.value
+        left, right = expression.children
+        b = self.builder
+        temporary = context.alloc_temp()
+        self.emit_expr(context, left)
+        b.emit(str_reg(0, SP, temporary))
+        self.emit_expr(context, right)
+        b.emit(ldr(1, SP, temporary))
+        context.release_temp()
+        b.emit(fmov_d_from_x(1, 1))
+        b.emit(fmov_d_from_x(0, 0))
+        if op in {"+", "-", "*", "/"}:
+            bases = {"+": 0x1E602800, "-": 0x1E603800,
+                     "*": 0x1E600800, "/": 0x1E601800}
+            b.emit(fp_register(bases[op], 0, 1, 0))
+            b.emit(fmov_x_from_d(0, 0))
+            return
+        if op in {"==", "!=", "<", "<=", ">", ">="}:
+            conditions = {"==": 0, "!=": 1, "<": 11, "<=": 13, ">": 12, ">=": 10}
+            true_label = b.new_label("double_compare_true")
+            end = b.new_label("double_compare_end")
+            b.emit(fp_register(0x1E602000, 0, 1, 0))
+            b.branch("cond", true_label, condition=conditions[op])
+            b.emit_many(load_immediate(0, 0))
+            b.branch("b", end)
+            b.label(true_label)
+            b.emit_many(load_immediate(0, 1))
+            b.label(end)
+            return
+        self.error(f"native backend does not yet support double operator '{op}'", expression)
+
+    def emit_symbol_address(self, symbol: ObjectSymbol) -> None:
+        self.builder.address("adrp", symbol.name, rd=0)
+        self.builder.address("add_addr", symbol.name, rd=0, rn=0)
+
+    def emit_function_address(self, name: str) -> None:
+        if name in self.functions:
+            self.builder.address("adr", "func_" + name, rd=0)
+        else:
+            self.builder.address("got_adrp", "_" + name, rd=0)
+            self.builder.address("got_load", "_" + name, rd=0, rn=0)
+
+    def emit_global_address(self, name: str) -> None:
+        self.emit_symbol_address(self.global_symbols[name])
+
+    def decode_string(self, expression: Expr) -> bytes:
+        text = expression.value
+        pieces: list[bytes] = []
+        # String literals are concatenated by the parser into one node.  Decode
+        # each quoted piece so adjacent literals retain their C semantics.
+        pattern = re.compile(r'(?:u8|u|U|L)?"(?:\\.|[^"\\])*"')
+        for match in pattern.finditer(text):
+            literal = match.group(0)
+            prefix = ""
+            for candidate in ("u8", "u", "U", "L"):
+                if literal.startswith(candidate) and literal[len(candidate)] == '"':
+                    prefix = candidate
+                    literal = literal[len(candidate):]
+                    break
+            try:
+                value = python_ast.literal_eval(literal)
+                if isinstance(value, bytes):
+                    data = value
+                else:
+                    data = str(value).encode("utf-8")
+                pieces.append(data)
+            except Exception:
+                self.error("could not decode C string literal", expression)
+        if not pieces:
+            self.error("could not decode C string literal", expression)
+        return b"".join(pieces) + b"\0"
+
+    def emit_string(self, expression: Expr) -> ObjectSymbol:
+        key = id(expression)
+        if key not in self.string_symbols:
+            data = self.decode_string(expression)
+            offset = self.align(len(self.data), 8)
+            self.data.extend(b"\0" * (offset - len(self.data)))
+            self.data.extend(data)
+            self.string_counter += 1
+            symbol = ObjectSymbol(f"__pycc_string_{self.translation_id}_{self.string_counter}", offset,
+                                  external=True, data=True)
+            self.data_symbols.append(symbol)
+            self.string_symbols[key] = symbol
+        return self.string_symbols[key]
+
+    def emit_expr(self, context: FunctionContext, expression: Expr) -> None:
+        kind = expression.kind
+        b = self.builder
+        if kind == "string":
+            self.emit_symbol_address(self.emit_string(expression))
+            return
+        if kind == "constant":
+            value = integer_value(expression)
+            if value is None and expression.value and "'" in expression.value:
+                try:
+                    literal = expression.value
+                    for prefix in ("u8", "u", "U", "L"):
+                        if literal.startswith(prefix) and len(literal) > len(prefix) and literal[len(prefix)] == "'":
+                            literal = literal[len(prefix):]
+                            break
+                    value = ord(python_ast.literal_eval(literal)[0])
+                except Exception:
+                    value = None
+            if value is None:
+                text = expression.value
+                numeric = re.sub(r"[fFlL]+$", "", text)
+                try:
+                    if re.search(r"[.eEpP]", numeric) or numeric.lower().startswith("0x"):
+                        floating = float.fromhex(numeric) if numeric.lower().startswith("0x") else float(numeric)
+                        bits = struct.unpack("<Q", struct.pack("<d", floating))[0]
+                        b.emit_many(load_immediate(0, bits))
+                        return
+                except (ValueError, OverflowError):
+                    pass
+            if value is None:
+                self.error("native backend currently supports integer and double constants only", expression)
+            b.emit_many(load_immediate(0, value))
+            return
+        if kind == "name":
+            symbol = expression.extra.get("symbol")
+            key = id(symbol) if symbol is not None else None
+            typ = context.symbol_types.get(key) or context.types.get(expression.value) or self.global_types.get(expression.value)
+            resolved = self.resolve_type(typ)
+            if resolved is not None and resolved.kind in {"struct", "union", "array"}:
+                self.emit_lvalue_address(context, expression)
+                return
+            if (key in context.symbol_slots or key in context.symbol_static or
+                    expression.value in context.slots or expression.value in context.static_symbols):
+                self.emit_lvalue_address(context, expression)
+                self.emit_load_type(typ)
+                return
+            if expression.value in self.global_symbols:
+                self.emit_global_address(expression.value)
+                self.emit_load_type(typ)
+                return
+            if symbol is not None and symbol.kind == "enum_constant" and symbol.value is not None:
+                b.emit_many(load_immediate(0, symbol.value))
+                return
+            if expression.value in self.integer_constants:
+                b.emit_many(load_immediate(0, self.integer_constants[expression.value]))
+                return
+            if expression.value in self.double_constants:
+                bits = struct.unpack("<Q", struct.pack("<d", self.double_constants[expression.value]))[0]
+                b.emit_many(load_immediate(0, bits))
+                return
+            if expression.value in self.functions or expression.value in self.external_declarations:
+                self.emit_function_address(expression.value)
+                return
+            if self.checker is not None:
+                symbol = self.checker.scopes[0].get(expression.value)
+                if symbol is not None and symbol.kind == "function":
+                    self.external_declarations.add(expression.value)
+                    self.emit_function_address(expression.value)
+                    return
+            self.error(f"native backend cannot resolve variable '{expression.value}'", expression)
+            return
+        if kind in {"member", "subscript"}:
+            self.emit_lvalue_address(context, expression)
+            typ = self.resolve_type(expression.extra.get("type"))
+            if typ is not None and typ.kind in {"struct", "union", "array"}:
+                return
+            self.emit_load_type(typ)
+            return
+        if kind == "cast":
+            target_type = self.resolve_type(expression.value)
+            source_type = self.resolve_type(expression.children[0].extra.get("type"))
+            self.emit_expr(context, expression.children[0])
+            if self.is_double_type(target_type) and not self.is_double_type(source_type):
+                b.emit(scvtf_d_from_x(0, 0))
+                b.emit(fmov_x_from_d(0, 0))
+            elif not self.is_double_type(target_type) and self.is_double_type(source_type):
+                b.emit(fmov_d_from_x(0, 0))
+                b.emit(fcvtzs_x_from_d(0, 0))
+            return
+        if kind == "sizeof":
+            if expression.children[0].kind == "string":
+                b.emit_many(load_immediate(0, len(self.decode_string(expression.children[0]))))
+            else:
+                typ = expression.children[0].extra.get("type")
+                b.emit_many(load_immediate(0, self.type_size(typ)))
+            return
+        if kind == "sizeof_type":
+            b.emit_many(load_immediate(0, self.type_size(expression.value)))
+            return
+        if kind == "unary":
+            self.emit_unary(context, expression)
+            return
+        if kind == "postfix":
+            self.emit_inc_dec(context, expression.children[0], 1 if expression.value == "++" else -1, False)
+            return
+        if kind == "assign":
+            self.emit_assignment(context, expression)
+            return
+        if kind == "binary":
+            self.emit_binary(context, expression)
+            return
+        if kind == "conditional":
+            otherwise = b.new_label("conditional_else")
+            end = b.new_label("conditional_end")
+            self.emit_expr(context, expression.children[0])
+            b.branch("cbz", otherwise, register=0)
+            self.emit_expr(context, expression.children[1])
+            b.branch("b", end)
+            b.label(otherwise)
+            self.emit_expr(context, expression.children[2])
+            b.label(end)
+            return
+        if kind == "call":
+            self.emit_call(context, expression)
+            return
+        self.error(f"native backend does not yet support expression '{kind}'", expression)
+
+    def emit_unary(self, context: FunctionContext, expression: Expr) -> None:
+        op = expression.value
+        child = expression.children[0]
+        b = self.builder
+        if op in {"++", "--"}:
+            self.emit_inc_dec(context, child, 1 if op == "++" else -1, True)
+            return
+        if op == "&":
+            if child.kind in {"name", "member", "subscript", "unary"}:
+                self.emit_lvalue_address(context, child)
+                return
+            self.error("native backend cannot take this address", expression)
+        if op == "*":
+            self.emit_expr(context, child)
+            pointer_type = self.resolve_type(child.extra.get("type"))
+            element_type = self.resolve_type(pointer_type.element) if pointer_type and pointer_type.kind == "pointer" else None
+            if element_type is not None and element_type.kind in {"struct", "union", "array"}:
+                return
+            self.emit_load_type(element_type)
+            return
+        self.emit_expr(context, child)
+        if op == "+":
+            return
+        if op == "-":
+            if self.is_double_type(child.extra.get("type")):
+                b.emit_many(load_immediate(1, 1 << 63))
+                b.emit(eor_reg(0, 0, 1))
+            else:
+                b.emit(sub_reg(0, XZR, 0))
+            return
+        if op == "!":
+            zero = b.new_label("logical_zero")
+            end = b.new_label("logical_end")
+            b.branch("cbz", zero, register=0)
+            b.emit_many(load_immediate(0, 0))
+            b.branch("b", end)
+            b.label(zero)
+            b.emit_many(load_immediate(0, 1))
+            b.label(end)
+            return
+        self.error(f"native backend does not yet support unary '{op}'", expression)
+
+    def emit_inc_dec(self, context: FunctionContext, expression: Expr, delta: int, prefix: bool) -> None:
+        if self.is_double_type(expression.extra.get("type")):
+            self.error("native backend does not yet support floating increment/decrement", expression)
+        b = self.builder
+        temporary = context.alloc_temp(2)
+        self.emit_lvalue_address(context, expression)
+        b.emit(str_reg(0, SP, temporary))
+        self.emit_load_type(expression.extra.get("type"))
+        if not prefix:
+            b.emit(str_reg(0, SP, temporary + 8))
+        amount = delta
+        typ = self.resolve_type(expression.extra.get("type"))
+        if typ is not None and typ.kind == "pointer" and typ.element is not None:
+            amount *= self.type_size(typ.element)
+        if amount > 0:
+            b.emit(add_imm(0, 0, amount))
+        else:
+            b.emit(sub_imm(0, 0, -amount))
+        b.emit(mov_reg(1, 0))
+        b.emit(ldr(0, SP, temporary))
+        self.emit_store_type(expression.extra.get("type"))
+        if prefix:
+            b.emit(mov_reg(0, 1))
+        else:
+            b.emit(ldr(0, SP, temporary + 8))
+        context.release_temp(2)
+
+    def emit_aggregate_copy(self, context: FunctionContext, typ: Type, destination: int, source: int) -> None:
+        b = self.builder
+        b.emit(ldr(1, SP, destination))
+        b.emit(ldr(2, SP, source))
+        size = self.type_size(typ)
+        offset = 0
+        while offset + 8 <= size:
+            b.emit(ldr(4, 2, offset))
+            b.emit(str_reg(4, 1, offset))
+            offset += 8
+        while offset < size:
+            b.emit(0x39400000 | (offset << 10) | (2 << 5) | 4)  # ldrb w4
+            b.emit(0x39000000 | (offset << 10) | (1 << 5) | 4)  # strb w4
+            offset += 1
+        b.emit(mov_reg(0, 1))
+
+    def emit_assignment(self, context: FunctionContext, expression: Expr) -> None:
+        target, value = expression.children
+        op = expression.value
+        b = self.builder
+        if op != "=":
+            binary = Expr("binary", op[:-1], [target, value],
+                          extra=dict(expression.extra), line=expression.line, column=expression.column)
+            assignment = Expr("assign", "=", [target, binary],
+                              extra=dict(expression.extra), line=expression.line, column=expression.column)
+            self.emit_assignment(context, assignment)
+            return
+        target_type = self.resolve_type(target.extra.get("type") or context.types.get(target.value) or self.global_types.get(target.value))
+        if target_type is not None and target_type.kind in {"struct", "union"}:
+            if value.kind not in {"name", "member", "subscript", "unary"}:
+                self.error("native backend currently copies aggregates from an lvalue only", expression)
+            temporary = context.alloc_temp(2)
+            self.emit_lvalue_address(context, value)
+            b.emit(str_reg(0, SP, temporary + 8))
+            self.emit_lvalue_address(context, target)
+            b.emit(str_reg(0, SP, temporary))
+            self.emit_aggregate_copy(context, target_type, temporary, temporary + 8)
+            context.release_temp(2)
+            return
+        temporary = context.alloc_temp()
+        self.emit_expr(context, value)
+        b.emit(str_reg(0, SP, temporary))
+        self.emit_lvalue_address(context, target)
+        b.emit(ldr(1, SP, temporary))
+        target_type = target.extra.get("type") or context.types.get(target.value) or self.global_types.get(target.value)
+        self.emit_store_type(target_type)
+        b.emit(mov_reg(0, 1))
+        context.release_temp()
+        return
+
+    def emit_binary(self, context: FunctionContext, expression: Expr) -> None:
+        op = expression.value
+        left, right = expression.children
+        b = self.builder
+        if self.is_double_expression(expression) and op not in {",", "&&", "||"}:
+            self.emit_double_binary(context, expression)
+            return
+        if op == ",":
+            self.emit_expr(context, left)
+            self.emit_expr(context, right)
+            return
+        if op in {"&&", "||"}:
+            false_label = b.new_label("logical_false")
+            true_label = b.new_label("logical_true")
+            end = b.new_label("logical_end")
+            self.emit_expr(context, left)
+            if op == "&&":
+                b.branch("cbz", false_label, register=0)
+                self.emit_expr(context, right)
+                b.branch("cbz", false_label, register=0)
+                b.emit_many(load_immediate(0, 1))
+                b.branch("b", end)
+                b.label(false_label)
+                b.emit_many(load_immediate(0, 0))
+                b.label(end)
+            else:
+                b.branch("cbnz", true_label, register=0)
+                self.emit_expr(context, right)
+                b.branch("cbz", false_label, register=0)
+                b.label(true_label)
+                b.emit_many(load_immediate(0, 1))
+                b.branch("b", end)
+                b.label(false_label)
+                b.emit_many(load_immediate(0, 0))
+                b.label(end)
+            return
+        temporary = context.alloc_temp()
+        self.emit_expr(context, left)
+        b.emit(str_reg(0, SP, temporary))
+        self.emit_expr(context, right)
+        b.emit(ldr(1, SP, temporary))
+        context.release_temp()
+        if op == "+": b.emit(add_reg(0, 1, 0))
+        elif op == "-": b.emit(sub_reg(0, 1, 0))
+        elif op == "*": b.emit(mul_reg(0, 1, 0))
+        elif op == "&": b.emit(and_reg(0, 1, 0))
+        elif op == "|": b.emit(or_reg(0, 1, 0))
+        elif op == "^": b.emit(eor_reg(0, 1, 0))
+        elif op in {"==", "!=", "<", "<=", ">", ">="}:
+            conditions = {"==": 0, "!=": 1, "<": 11, "<=": 13, ">": 12, ">=": 10}
+            true_label = b.new_label("compare_true")
+            end = b.new_label("compare_end")
+            b.emit(cmp_reg(1, 0))
+            b.branch("cond", true_label, condition=conditions[op])
+            b.emit_many(load_immediate(0, 0))
+            b.branch("b", end)
+            b.label(true_label)
+            b.emit_many(load_immediate(0, 1))
+            b.label(end)
+        elif op in {"/", "%", "<<", ">>"}:
+            result_type = expression.extra.get("type")
+            unsigned = result_type is not None and result_type.signed is False
+            if op in {"/", "%"}:
+                base = 0x9AC00800 if unsigned else 0x9AC00C00
+                if op == "/":
+                    b.emit(base | (1 << 5))  # sdiv/udiv x0, x1, x0
+                else:
+                    b.emit(base | (1 << 5) | 2)  # quotient in x2
+                    b.emit(mul_reg(2, 2, 0))
+                    b.emit(sub_reg(0, 1, 2))
+            else:
+                if op == "<<":
+                    base = 0x9AC02000
+                else:
+                    base = 0x9AC02400 if unsigned else 0x9AC02800
+                b.emit(base | (1 << 5))  # variable shift x0, x1, x0
+        else:
+            self.error(f"native backend does not yet support binary operator '{op}'", expression)
+
+    def emit_call(self, context: FunctionContext, expression: Expr) -> None:
+        callee = expression.children[0]
+        callee_type = self.resolve_type(callee.extra.get("type"))
+        direct = (
+            callee.kind == "name" and
+            (callee.value in self.functions or callee.value in self.external_declarations) and
+            callee.value not in context.slots and callee.value not in context.static_symbols and
+            callee.value not in self.global_symbols
+        )
+        if not direct and callee.kind == "name" and callee.value not in context.slots and \
+                callee.value not in context.static_symbols and callee.value not in self.global_symbols and \
+                callee.value not in self.functions and callee.value not in self.external_declarations:
+            self.error(f"native backend has no declaration for external function '{callee.value}'", expression)
+        local_function = self.functions.get(callee.value) if direct else None
+        external_symbol = self.checker.scopes[0].get(callee.value) if self.checker is not None and direct else None
+        expected_params = None
+        return_type = None
+        if local_function is not None:
+            expected_params = local_function.params
+            return_type = local_function.return_type
+        elif direct and external_symbol is not None and external_symbol.type.kind == "function":
+            expected_params = [Param(None, param) for param in (external_symbol.type.params or [])]
+            return_type = external_symbol.type.return_type
+        elif not direct:
+            function_type = callee_type.element if callee_type and callee_type.kind == "pointer" else callee_type
+            if function_type is not None and function_type.kind == "function":
+                expected_params = [Param(None, param) for param in (function_type.params or [])]
+                return_type = function_type.return_type
+        args = expression.children[1:]
+        function_type = None
+        if local_function is not None:
+            function_type = local_function.declarator.resolved_type
+        elif direct and external_symbol is not None:
+            function_type = external_symbol.type
+        elif not direct and callee_type is not None and callee_type.kind == "pointer":
+            function_type = callee_type.element
+        variadic = bool(function_type is not None and function_type.variadic)
+        named_count = len(expected_params or []) if variadic else len(args)
+        if len(args) > 8:
+            self.error("native backend currently supports at most eight call arguments", expression)
+        temporary = context.alloc_temp(len(args) + (0 if direct else 1) or 1)
+        argument_base = temporary if direct else temporary + 8
+        b = self.builder
+        if not direct:
+            self.emit_expr(context, callee)
+            b.emit(str_reg(0, SP, temporary))
+        for index, arg in enumerate(args):
+            self.emit_expr(context, arg)
+            expected_type = expected_params[index].type if expected_params is not None and index < len(expected_params) else arg.extra.get("type")
+            if self.is_double_type(expected_type) and not self.is_double_type(arg.extra.get("type")):
+                b.emit(scvtf_d_from_x(0, 0))
+                b.emit(fmov_x_from_d(0, 0))
+            elif not self.is_double_type(expected_type) and self.is_double_type(arg.extra.get("type")):
+                b.emit(fmov_d_from_x(0, 0))
+                b.emit(fcvtzs_x_from_d(0, 0))
+            b.emit(str_reg(0, SP, argument_base + index * 8))
+        integer_argument = 0
+        double_argument = 0
+        for index, arg in enumerate(args):
+            if variadic and index >= named_count:
+                continue
+            expected_type = expected_params[index].type if expected_params is not None and index < len(expected_params) else arg.extra.get("type")
+            if self.is_double_type(expected_type):
+                b.emit(ldr(15, SP, argument_base + index * 8))
+                b.emit(fmov_d_from_x(double_argument, 15))
+                double_argument += 1
+            else:
+                b.emit(ldr(integer_argument, SP, argument_base + index * 8))
+                integer_argument += 1
+        outgoing = 0
+        if not direct:
+            b.emit(ldr(16, SP, temporary))
+        if variadic:
+            variadic_count = max(0, len(args) - named_count)
+            outgoing = self.align(max(16, variadic_count * 8), 16)
+            b.emit(sub_imm(SP, SP, outgoing))
+            for index in range(named_count, len(args)):
+                b.emit(ldr(15, SP, outgoing + argument_base + index * 8))
+                b.emit(str_reg(15, SP, (index - named_count) * 8))
+        if not direct:
+            b.emit(blr(16))
+        elif local_function is not None:
+            b.branch("bl", "func_" + callee.value)
+        else:
+            b.branch("bl_ext", "_" + callee.value)
+        if outgoing:
+            b.emit(add_imm(SP, SP, outgoing))
+        context.release_temp(len(args) + (0 if direct else 1) or 1)
+        if self.is_double_type(return_type):
+            b.emit(fmov_x_from_d(0, 0))
+
+
+def generate_scalar_native(program: Program, filename: str, include_start: bool) -> bytes:
+    return ScalarCompiler(program, filename).compile(include_start=include_start)

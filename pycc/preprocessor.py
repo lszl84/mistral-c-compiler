@@ -1,0 +1,777 @@
+"""A compact C preprocessor.
+
+System headers are deliberately left as #include directives in the generated C
+translation unit.  The pycc parser handles the source translation unit itself;
+the system compiler remains responsible for the declarations in those headers.
+Object-like and function-like macros, conditional inclusion, and the usual
+built-in macros are implemented here.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import datetime as _datetime
+import os
+import re
+import sys
+from typing import Iterable
+
+from .errors import CompileError, Diagnostic, SourceLocation
+from .lexer import Lexer, Token
+
+
+@dataclass
+class Macro:
+    name: str
+    params: list[str] | None = None  # None means object-like
+    variadic: bool = False
+    variadic_name: str | None = None
+    replacement: list[Token] = field(default_factory=list)
+    line: int = 1
+
+
+@dataclass
+class Preprocessed:
+    tokens: list[Token]
+    includes: list[str]
+    pragmas: list[str]
+    source: str
+    diagnostics: list[Diagnostic] = field(default_factory=list)
+
+
+class Preprocessor:
+    def __init__(self, source: str, filename: str = "<input>",
+                 include_dirs: Iterable[str] = (), defines: Iterable[str] = ()):
+        self.source = source
+        self.filename = filename
+        self.include_dirs = list(include_dirs)
+        self.macros: dict[str, Macro] = {}
+        self.includes: list[str] = []
+        self.pragmas: list[str] = []
+        self.diagnostics: list[Diagnostic] = []
+        self.include_stack: list[str] = []
+        if not filename.startswith("<"):
+            self.include_stack.append(os.path.abspath(filename))
+        self._install_builtins()
+        for definition in defines:
+            self.define_from_text(definition, "<command-line>")
+        if "NDEBUG" in self.macros:
+            self._set_assert_macro()
+
+    def _install_builtins(self) -> None:
+        self.macros["__STDC__"] = self._object_macro("__STDC__", "1")
+        self.macros["__STDC_HOSTED__"] = self._object_macro("__STDC_HOSTED__", "1")
+        self.macros["__STDC_VERSION__"] = self._object_macro("__STDC_VERSION__", "202311L")
+        # __cplusplus is intentionally not defined in a C translation unit.
+        # Defining it to 0 would still make #ifdef __cplusplus true.
+        # Common macros whose definitions would otherwise be hidden inside a
+        # system header which pycc intentionally leaves for the C backend.
+        for name, text in {
+            "NULL": "((void *)0)", "EXIT_SUCCESS": "0", "EXIT_FAILURE": "1",
+            "EOF": "(-1)", "SEEK_SET": "0", "SEEK_CUR": "1", "SEEK_END": "2",
+            "RAND_MAX": "2147483647", "true": "1", "false": "0",
+        }.items():
+            self.macros[name] = self._object_macro(name, text)
+        self.define_directive("va_start(ap, last) __builtin_va_start(ap, last)", 1)
+        self.define_directive("va_end(ap) __builtin_va_end(ap)", 1)
+        self.define_directive("va_arg(ap, type) __builtin_va_arg(ap, type)", 1)
+        self.define_directive("va_copy(dest, src) __builtin_va_copy(dest, src)", 1)
+        self._set_assert_macro()
+        self.define_directive("offsetof(type, member) __builtin_offsetof(type, member)", 1)
+
+    def _set_assert_macro(self) -> None:
+        if "NDEBUG" in self.macros:
+            self.define_directive("assert(expr) ((void)0)", 1)
+        else:
+            assert_function = "__assert_rtn" if sys.platform == "darwin" else "__assert_fail"
+            self.define_directive(f"assert(expr) ((expr) ? (void)0 : {assert_function}(#expr, __FILE__, __LINE__, __func__))", 1)
+
+    def _object_macro(self, name: str, text: str) -> Macro:
+        toks = Lexer(text, self.filename).tokenize()[:-1]
+        return Macro(name, replacement=toks)
+
+    def error(self, message: str, line: int, column: int = 1):
+        raise CompileError(message, SourceLocation(self.filename, line, column))
+
+    def define_from_text(self, text: str, filename: str = "<command-line>") -> None:
+        # Command-line definitions use the same grammar as #define, without the
+        # leading '#define'.
+        toks = Lexer(text, filename).tokenize()[:-1]
+        if not toks or toks[0].kind != "IDENT":
+            raise CompileError("invalid macro definition", SourceLocation(filename, 1, 1))
+        name = toks[0].value
+        if len(toks) > 1 and toks[1].value == "(":
+            # Parse as a function-like macro by reconstructing a directive.
+            self.define_directive(text, 1, filename)
+        else:
+            self.macros[name] = Macro(name, replacement=toks[1:])
+
+    @staticmethod
+    def _split_logical_lines(source: str):
+        """Yield (first_line_number, text) with backslash continuations joined."""
+        physical = source.splitlines(keepends=True)
+        i = 0
+        number = 1
+        while i < len(physical):
+            first = number
+            text = physical[i]
+            number += 1
+            i += 1
+            while text.rstrip("\r\n").endswith("\\") and i < len(physical):
+                text = text.rstrip("\r\n")[:-1] + physical[i]
+                number += 1
+                i += 1
+            yield first, text
+
+    @staticmethod
+    def _directive(line: str):
+        """Return (hash position, directive text), or None for ordinary code."""
+        # A # only starts a directive at the beginning of a logical line,
+        # ignoring horizontal whitespace.  Comments are handled by the lexer;
+        # this conservative check avoids most false positives in block comments.
+        m = re.match(r"[ \t]*#", line)
+        if not m:
+            return None
+        rest = line[m.end():]
+        m2 = re.match(r"([A-Za-z_][A-Za-z0-9_]*)?", rest)
+        word = m2.group(1) or ""
+        return m.start(), word, rest[m2.end():]
+
+    @staticmethod
+    def _comment_state(line: str, in_comment: bool) -> bool:
+        """Track enough comment state to avoid treating commented-out # as a directive."""
+        i = 0
+        quote = None
+        escaped = False
+        while i < len(line):
+            if in_comment:
+                end = line.find("*/", i)
+                if end < 0:
+                    return True
+                in_comment = False
+                i = end + 2
+                continue
+            c = line[i]
+            if quote:
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == quote:
+                    quote = None
+                i += 1
+                continue
+            if c in "\"'":
+                quote = c
+                i += 1
+                continue
+            if line.startswith("//", i):
+                break
+            if line.startswith("/*", i):
+                in_comment = True
+                i += 2
+                continue
+            i += 1
+        return in_comment
+
+    def _resolve_include(self, rest: str, line: int):
+        """Return (path, quoted) for a local include, or (None, quoted)."""
+        rest = rest.strip()
+        quoted = rest.startswith('"')
+        if quoted:
+            match = re.match(r'"([^"]+)"', rest)
+            name = match.group(1) if match else None
+        elif rest.startswith("<"):
+            match = re.match(r"<([^>]+)>", rest)
+            name = match.group(1) if match else None
+            quoted = False
+        else:
+            return None, False
+        if not name:
+            self.error("malformed #include directive", line)
+            return None, quoted
+        candidates: list[str] = []
+        if quoted:
+            base = os.path.dirname(os.path.abspath(self.filename)) if not self.filename.startswith("<") else os.getcwd()
+            candidates.append(os.path.join(base, name))
+        candidates.extend(os.path.join(directory, name) for directory in self.include_dirs)
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return os.path.abspath(candidate), quoted
+        return None, quoted
+
+    def _inline_local_include(self, path: str) -> str:
+        if path in self.include_stack:
+            self.error(f"recursive include of '{path}'", 1)
+        try:
+            source = open(path, encoding="utf-8").read()
+        except OSError as error:
+            self.error(str(error), 1)
+        child = Preprocessor(source, path, self.include_dirs)
+        # Macros, include guards, diagnostics, and collected system headers are
+        # shared across the include boundary.
+        child.macros = self.macros
+        child.includes = self.includes
+        child.pragmas = self.pragmas
+        child.diagnostics = self.diagnostics
+        child.include_stack = self.include_stack
+        self.include_stack.append(path)
+        try:
+            return child.preprocess().source
+        finally:
+            self.include_stack.pop()
+
+    def preprocess(self) -> Preprocessed:
+        active_lines: list[str] = []
+        # frame: [parent_active, this_branch_active, any_branch_taken, saw_else]
+        conditions: list[list[bool]] = []
+        in_comment = False
+
+        def is_active() -> bool:
+            return all(frame[1] for frame in conditions)
+
+        for line_number, raw in self._split_logical_lines(self.source):
+            at_comment = in_comment
+            directive = None if at_comment else self._directive(raw)
+            in_comment = self._comment_state(raw, in_comment)
+            if directive is None:
+                active_lines.append(raw if is_active() else "\n" if raw.endswith("\n") else "")
+                continue
+
+            _, word, rest = directive
+            word = word or ""
+            rest = rest.strip()
+            parent_active = all(frame[1] for frame in conditions[:-1]) if word in {
+                "elif", "else", "endif"} else is_active()
+
+            if word == "if":
+                parent = is_active()
+                value = self.eval_condition(rest, line_number) if parent else False
+                conditions.append([parent, parent and value, parent and value, False])
+                active_lines.append("\n" if raw.endswith("\n") else "")
+                continue
+            if word in {"ifdef", "ifndef"}:
+                parent = is_active()
+                name = rest.split()[0] if rest.split() else ""
+                if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+                    self.error(f"#${word} expects a macro name", line_number)
+                value = name in self.macros
+                if word == "ifndef":
+                    value = not value
+                conditions.append([parent, parent and value, parent and value, False])
+                active_lines.append("\n" if raw.endswith("\n") else "")
+                continue
+            if word == "elif":
+                if not conditions or conditions[-1][3]:
+                    self.error("#elif without a matching #if", line_number)
+                frame = conditions[-1]
+                parent = frame[0]
+                value = self.eval_condition(rest, line_number) if parent and not frame[2] else False
+                frame[1] = parent and not frame[2] and value
+                frame[2] = frame[2] or frame[1]
+                active_lines.append("\n" if raw.endswith("\n") else "")
+                continue
+            if word == "else":
+                if not conditions or conditions[-1][3]:
+                    self.error("#else without a matching #if", line_number)
+                frame = conditions[-1]
+                frame[1] = frame[0] and not frame[2]
+                frame[2] = True
+                frame[3] = True
+                active_lines.append("\n" if raw.endswith("\n") else "")
+                continue
+            if word == "endif":
+                if not conditions:
+                    self.error("#endif without a matching #if", line_number)
+                conditions.pop()
+                active_lines.append("\n" if raw.endswith("\n") else "")
+                continue
+
+            if not is_active():
+                active_lines.append("\n" if raw.endswith("\n") else "")
+                continue
+            if word == "include":
+                path, quoted = self._resolve_include(rest, line_number)
+                if path is not None and quoted:
+                    active_lines.append(self._inline_local_include(path))
+                else:
+                    self.includes.append("#include " + rest)
+            elif word == "define":
+                self.define_directive(rest, line_number)
+                if rest.split(None, 1)[0].split("(", 1)[0] == "NDEBUG":
+                    self._set_assert_macro()
+            elif word == "undef":
+                name = rest.split()[0] if rest.split() else ""
+                if not name:
+                    self.error("#undef expects a macro name", line_number)
+                self.macros.pop(name, None)
+                if name == "NDEBUG":
+                    self._set_assert_macro()
+            elif word == "error":
+                self.error(rest or "#error", line_number)
+            elif word == "warning":
+                self.diagnostics.append(Diagnostic(rest or "#warning",
+                                                   SourceLocation(self.filename, line_number), "warning"))
+            elif word == "pragma":
+                self.pragmas.append("#pragma " + rest)
+            elif word == "line":
+                # Line control is useful for generated code, but pycc's source
+                # locations are more useful when left untouched.
+                self.pragmas.append("#line " + rest)
+            elif not word:
+                # A null directive.
+                pass
+            else:
+                self.error(f"unsupported preprocessor directive '#{word}'", line_number)
+            active_lines.append("\n" if raw.endswith("\n") else "")
+
+        if conditions:
+            self.error("unterminated conditional inclusion directive", len(self.source.splitlines()) or 1)
+
+        active_source = "".join(active_lines)
+        tokens = Lexer(active_source, self.filename).tokenize()
+        tokens = self.expand_tokens(tokens)
+        rendered = self.render_tokens(tokens)
+        return Preprocessed(tokens, self.includes, self.pragmas, rendered, self.diagnostics)
+
+    def define_directive(self, text: str, line: int, filename: str | None = None) -> None:
+        filename = filename or self.filename
+        toks = Lexer(text, filename).tokenize()[:-1]
+        if not toks or toks[0].kind != "IDENT":
+            self.error("expected macro name after #define", line)
+        name = toks[0].value
+        pos = 1
+        params: list[str] | None = None
+        variadic = False
+        variadic_name: str | None = None
+        if pos < len(toks) and toks[pos].value == "(" and toks[pos].pos == toks[pos - 1].end:
+            pos += 1
+            params = []
+            if pos < len(toks) and toks[pos].value == ")":
+                pos += 1
+            else:
+                while pos < len(toks):
+                    if toks[pos].value == "...":
+                        variadic = True
+                        pos += 1
+                        if pos < len(toks) and toks[pos].value == ")":
+                            pos += 1
+                            break
+                        self.error("expected ')' after '...'", line)
+                    if toks[pos].kind != "IDENT":
+                        self.error("expected macro parameter name", line)
+                    params.append(toks[pos].value)
+                    pos += 1
+                    if pos < len(toks) and toks[pos].value == "...":
+                        # GNU/named variadic parameter: args...
+                        variadic = True
+                        variadic_name = params.pop()
+                        pos += 1
+                        if pos < len(toks) and toks[pos].value == ")":
+                            pos += 1
+                            break
+                        self.error("expected ')' after named variadic parameter", line)
+                    if pos < len(toks) and toks[pos].value == ",":
+                        pos += 1
+                        continue
+                    if pos < len(toks) and toks[pos].value == ")":
+                        pos += 1
+                        break
+                    self.error("expected ',' or ')' in macro parameter list", line)
+        replacement = toks[pos:]
+        self.macros[name] = Macro(name=name, params=params, variadic=variadic,
+                                  variadic_name=variadic_name, replacement=replacement, line=line)
+
+    @staticmethod
+    def _clone_token(tok: Token, line: int | None = None) -> Token:
+        return Token(tok.kind, tok.value, line or tok.line, tok.column, tok.pos, tok.end)
+
+    def _stringify(self, tokens: Iterable[Token]) -> str:
+        text = " ".join(t.value for t in tokens)
+        return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    def _paste(self, left: Token, right: Token) -> list[Token]:
+        text = left.value + right.value
+        try:
+            toks = Lexer(text, self.filename).tokenize()[:-1]
+            if len(toks) == 1:
+                return [self._clone_token(toks[0], left.line)]
+        except CompileError:
+            pass
+        # Invalid paste is a constraint violation, but retaining the tokens gives
+        # the parser a more useful subsequent diagnostic.
+        return [self._clone_token(left, left.line), self._clone_token(right, right.line)]
+
+    def _function_arguments(self, tokens: list[Token], open_index: int):
+        """Return (arguments, index after closing parenthesis)."""
+        args: list[list[Token]] = []
+        current: list[Token] = []
+        depth = 0
+        i = open_index + 1
+        if i < len(tokens) and tokens[i].value == ")":
+            return [[]], i + 1
+        while i < len(tokens):
+            value = tokens[i].value
+            if value == "(":
+                depth += 1
+            elif value == ")":
+                if depth == 0:
+                    args.append(current)
+                    return args, i + 1
+                depth -= 1
+            if value == "," and depth == 0:
+                args.append(current)
+                current = []
+            else:
+                current.append(tokens[i])
+            i += 1
+        raise CompileError("unterminated macro invocation")
+
+    def _substitute(self, macro: Macro, args: list[list[Token]], invocation_line: int) -> list[Token]:
+        params = macro.params or []
+        mapping: dict[str, list[Token]] = {}
+        for i, param in enumerate(params):
+            mapping[param] = args[i] if i < len(args) else []
+        if macro.variadic:
+            fixed_count = len(params)
+            combined: list[Token] = []
+            for index, arg in enumerate(args[fixed_count:]):
+                if index:
+                    combined.append(Token("PUNCT", ",", invocation_line, 1, 0, 0))
+                combined.extend(arg)
+            mapping["__VA_ARGS__"] = combined
+            if macro.variadic_name:
+                mapping[macro.variadic_name] = combined
+        result: list[Token] = []
+        i = 0
+        repl = macro.replacement
+        while i < len(repl):
+            tok = repl[i]
+            # # parameter
+            if tok.value == "#" and i + 1 < len(repl) and repl[i + 1].value in mapping:
+                value = self._stringify(mapping[repl[i + 1].value])
+                result.append(Token("STRING", value, invocation_line, tok.column, tok.pos, tok.end))
+                i += 2
+                continue
+            # token paste, including a parameter on either side
+            if tok.value == "##" and result:
+                next_tok = repl[i + 1] if i + 1 < len(repl) else None
+                right_tokens = mapping.get(next_tok.value, [next_tok]) if next_tok else []
+                if right_tokens:
+                    left = result.pop()
+                    pasted = self._paste(left, right_tokens[0])
+                    result.extend(pasted)
+                    result.extend(right_tokens[1:])
+                    i += 2
+                    continue
+            if tok.value in mapping:
+                values = mapping[tok.value]
+                # If adjacent to ##, leave the parameter for the paste logic.
+                if (i > 0 and repl[i - 1].value == "##") or (i + 1 < len(repl) and repl[i + 1].value == "##"):
+                    result.extend(self._clone_token(t, invocation_line) for t in values)
+                else:
+                    expanded: list[Token] = []
+                    for value_tok in values:
+                        expanded.extend(self.expand_tokens([value_tok], frozenset({macro.name})))
+                    result.extend(self._clone_token(t, invocation_line) for t in expanded)
+                i += 1
+                continue
+            result.append(self._clone_token(tok, invocation_line))
+            i += 1
+        # A second pass handles ## produced by parameter substitution and any
+        # remaining pasted pairs.
+        if any(t.value == "##" for t in result):
+            cleaned: list[Token] = []
+            i = 0
+            while i < len(result):
+                if result[i].value == "##" and cleaned and i + 1 < len(result):
+                    right = result[i + 1]
+                    cleaned.extend(self._paste(cleaned.pop(), right))
+                    i += 2
+                else:
+                    cleaned.append(result[i])
+                    i += 1
+            result = cleaned
+        return result
+
+    def expand_tokens(self, tokens: list[Token], disabled: frozenset[str] = frozenset()) -> list[Token]:
+        result: list[Token] = []
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok.kind == "EOF":
+                result.append(tok)
+                i += 1
+                continue
+            if tok.kind == "IDENT":
+                name = tok.value
+                if name == "__FILE__":
+                    result.append(Token("STRING", '"' + self.filename.replace("\\", "\\\\").replace('"', '\\"') + '"',
+                                        tok.line, tok.column, tok.pos, tok.end))
+                    i += 1
+                    continue
+                if name == "__LINE__":
+                    result.append(Token("NUMBER", str(tok.line), tok.line, tok.column, tok.pos, tok.end))
+                    i += 1
+                    continue
+                if name in {"__DATE__", "__TIME__"}:
+                    now = _datetime.datetime.now()
+                    value = now.strftime('%b %d %Y' if name == "__DATE__" else '%H:%M:%S')
+                    result.append(Token("STRING", f'"{value}"', tok.line, tok.column, tok.pos, tok.end))
+                    i += 1
+                    continue
+                macro = self.macros.get(name)
+                if macro is not None and name not in disabled:
+                    if macro.params is None:
+                        replacement = [self._clone_token(t, tok.line) for t in macro.replacement]
+                        result.extend(self.expand_tokens(replacement, disabled | {name}))
+                        i += 1
+                        continue
+                    if i + 1 < len(tokens) and tokens[i + 1].value == "(":
+                        args, next_i = self._function_arguments(tokens, i + 1)
+                        expected = len(macro.params or [])
+                        if expected == 0 and len(args) == 1 and not args[0]:
+                            args = []
+                        if not macro.variadic and len(args) != expected:
+                            self.error(f"macro '{name}' expects {expected} argument(s), got {len(args)}", tok.line, tok.column)
+                        if macro.variadic and len(args) < expected:
+                            self.error(f"macro '{name}' expects at least {expected} argument(s)", tok.line, tok.column)
+                        replacement = self._substitute(macro, args, tok.line)
+                        result.extend(self.expand_tokens(replacement, disabled | {name}))
+                        i = next_i
+                        continue
+            result.append(tok)
+            i += 1
+        return result
+
+    @staticmethod
+    def render_tokens(tokens: list[Token]) -> str:
+        out: list[str] = []
+        previous_line = 1
+        for tok in tokens:
+            if tok.kind == "EOF":
+                break
+            while previous_line < tok.line:
+                out.append("\n")
+                previous_line += 1
+            if out and not out[-1].endswith("\n") and tok.kind in {"IDENT", "NUMBER", "STRING", "CHAR"}:
+                out.append(" ")
+            out.append(tok.value)
+            previous_line = tok.line
+        return "".join(out) + "\n"
+
+    # ---- Conditional expression evaluator -------------------------------
+    def eval_condition(self, text: str, line: int):
+        toks = Lexer(text, self.filename).tokenize()[:-1]
+        # Protect defined operands before macro expansion, then perform the
+        # normal macro expansion pass so function-like macros work in #if too.
+        protected: list[Token] = []
+        i = 0
+        while i < len(toks):
+            if toks[i].value == "defined":
+                i += 1
+                parenthesized = i < len(toks) and toks[i].value == "("
+                if parenthesized:
+                    i += 1
+                if i >= len(toks) or toks[i].kind != "IDENT":
+                    self.error("defined expects an identifier", line)
+                value = int(toks[i].value in self.macros)
+                protected.append(Token("NUMBER", str(value), toks[i].line, toks[i].column,
+                                       toks[i].pos, toks[i].end))
+                i += 1
+                if parenthesized and i < len(toks) and toks[i].value == ")":
+                    i += 1
+                continue
+            protected.append(toks[i])
+            i += 1
+        expanded = self.expand_tokens(protected)
+        parser = _PPExpression(self, expanded[:-1] if expanded and expanded[-1].kind == "EOF" else expanded, line)
+        value = parser.parse()
+        return bool(value)
+
+
+class _PPExpression:
+    PRECEDENCE = {
+        "||": 1, "&&": 2, "|": 3, "^": 4, "&": 5,
+        "==": 6, "!=": 6, "<": 7, "<=": 7, ">": 7, ">=": 7,
+        "<<": 8, ">>": 8, "+": 9, "-": 9, "*": 10, "/": 10, "%": 10,
+    }
+
+    def __init__(self, pp: Preprocessor, tokens: list[Token], line: int):
+        self.pp = pp
+        self.tokens = tokens
+        self.i = 0
+        self.line = line
+        self.suppress = 0
+
+    def peek(self, value: str | None = None) -> bool:
+        if self.i >= len(self.tokens):
+            return False
+        return value is None or self.tokens[self.i].value == value
+
+    def take(self, value: str | None = None) -> Token:
+        if not self.peek(value):
+            got = self.tokens[self.i].value if self.i < len(self.tokens) else "end of expression"
+            self.pp.error(f"expected {value or 'expression'}, got {got}", self.line)
+        tok = self.tokens[self.i]
+        self.i += 1
+        return tok
+
+    @staticmethod
+    def number_value(text: str) -> int:
+        text = text.replace("'", "")
+        if text.lower().startswith("0x"):
+            text = re.sub(r"[uUlL]+$", "", text)
+        else:
+            text = re.sub(r"[uUlLfF]+$", "", text)
+        try:
+            if re.match(r"^0[xX][0-9a-fA-F]+$", text):
+                return int(text, 16)
+            if re.match(r"^0[bB][01]+$", text):
+                return int(text, 2)
+            if len(text) > 1 and text.startswith("0") and re.match(r"^0[0-7]+$", text):
+                return int(text, 8)
+            return int(text, 10)
+        except ValueError:
+            raise ValueError(text)
+
+    @staticmethod
+    def divide(left: int, right: int) -> int:
+        quotient = abs(left) // abs(right)
+        return -quotient if (left < 0) != (right < 0) else quotient
+
+    def primary(self) -> int:
+        if self.peek("("):
+            self.take("(")
+            value = self.expression()
+            self.take(")")
+            return value
+        if self.peek("defined"):
+            self.take()
+            parenthesized = self.peek("(")
+            if parenthesized:
+                self.take("(")
+            tok = self.take()
+            if tok.kind != "IDENT":
+                self.pp.error("defined expects an identifier", self.line)
+            if parenthesized:
+                self.take(")")
+            return int(tok.value in self.pp.macros)
+        tok = self.take()
+        if tok.kind == "NUMBER":
+            try:
+                return self.number_value(tok.value)
+            except ValueError:
+                self.pp.error(f"invalid integer constant '{tok.value}' in #if", self.line, tok.column)
+        if tok.kind == "CHAR":
+            try:
+                import ast
+                literal = tok.value
+                for prefix in ("u8", "u", "U", "L"):
+                    if literal.startswith(prefix) and len(literal) > len(prefix) and literal[len(prefix)] in "'\"":
+                        literal = literal[len(prefix):]
+                        break
+                value = ast.literal_eval(literal)
+                if isinstance(value, bytes):
+                    value = value[0] if value else 0
+                elif isinstance(value, str):
+                    value = ord(value[0]) if value else 0
+                return int(value)
+            except Exception:
+                self.pp.error("invalid character constant in #if", self.line, tok.column)
+        if tok.kind == "IDENT":
+            if tok.value in {"true", "false"}:
+                return int(tok.value == "true")
+            macro = self.pp.macros.get(tok.value)
+            if macro is not None and macro.params is None:
+                nested = _PPExpression(self.pp, macro.replacement, self.line)
+                return nested.parse()
+            return 0  # C preprocessor undefined identifiers have value zero.
+        self.pp.error(f"unexpected token '{tok.value}' in #if", self.line, tok.column)
+        return 0
+
+    def unary(self) -> int:
+        if self.peek("!") or self.peek("~") or self.peek("-") or self.peek("+"):
+            op = self.take().value
+            value = self.unary()
+            return {"!": int(not value), "~": ~value, "-": -value, "+": value}[op]
+        return self.primary()
+
+    def expression(self, min_precedence: int = 1) -> int:
+        left = self.unary()
+        while self.i < len(self.tokens):
+            op = self.tokens[self.i].value
+            precedence = self.PRECEDENCE.get(op)
+            if precedence is None or precedence < min_precedence:
+                break
+            self.take()
+            short_circuit = (op == "&&" and not left) or (op == "||" and bool(left))
+            if short_circuit:
+                self.suppress += 1
+            try:
+                right = self.expression(precedence + 1)
+            finally:
+                if short_circuit:
+                    self.suppress -= 1
+            if op == "+": left = left + right
+            elif op == "-": left = left - right
+            elif op == "*": left = left * right
+            elif op == "/":
+                if right == 0:
+                    if self.suppress:
+                        left = 0
+                    else:
+                        self.pp.error("division by zero in #if", self.line)
+                else:
+                    left = self.divide(left, right)
+            elif op == "%":
+                if right == 0:
+                    if self.suppress:
+                        left = 0
+                    else:
+                        self.pp.error("division by zero in #if", self.line)
+                else:
+                    left = left - self.divide(left, right) * right
+            elif op == "<<": left = left << right
+            elif op == ">>": left = left >> right
+            elif op == "<": left = int(left < right)
+            elif op == "<=": left = int(left <= right)
+            elif op == ">": left = int(left > right)
+            elif op == ">=": left = int(left >= right)
+            elif op == "==": left = int(left == right)
+            elif op == "!=": left = int(left != right)
+            elif op == "&": left = left & right
+            elif op == "^": left = left ^ right
+            elif op == "|": left = left | right
+            elif op == "&&": left = int(bool(left) and bool(right))
+            elif op == "||": left = int(bool(left) or bool(right))
+        # Conditional operator has lower precedence than all binary operators.
+        if min_precedence == 1 and self.peek("?"):
+            self.take("?")
+            if left:
+                yes = self.expression()
+                self.suppress += 1
+                try:
+                    self.take(":")
+                    no = self.expression()
+                finally:
+                    self.suppress -= 1
+            else:
+                self.suppress += 1
+                try:
+                    yes = self.expression()
+                    self.take(":")
+                finally:
+                    self.suppress -= 1
+                no = self.expression()
+            left = yes if left else no
+        return left
+
+    def parse(self) -> int:
+        value = self.expression()
+        if self.i != len(self.tokens):
+            self.pp.error(f"unexpected token '{self.tokens[self.i].value}' in #if", self.line)
+        return value
+
+
+def preprocess(source: str, filename: str = "<input>", **kwargs) -> Preprocessed:
+    return Preprocessor(source, filename, **kwargs).preprocess()

@@ -1,0 +1,119 @@
+# pycc — ANSI C compiler project
+
+pycc is a work-in-progress ANSI C compiler written in Python, developed with AI
+assistance on macOS arm64. It preprocesses and parses C, performs semantic
+analysis and optimization, and generates native macOS arm64 object files for
+linking with a standard linker.
+
+It is **not yet a complete ANSI/ISO C implementation**; see the limitations
+below. No GCC, Clang, `cc`, or other C compiler is used by the native build path.
+
+The native backend targets **macOS arm64 Mach-O objects**. A standard linker
+such as `ld` performs the final link. The cJSON sources, including
+`cJSON_Utils.c` and `test.c`, have been successfully built and run this way.
+
+## Quick start
+
+```sh
+# Compile C to a pycc-owned object file
+python3 -m pycc tests/native_return.c -c -o native_return.o
+
+# Compile and link an executable using only pycc and the standard linker
+python3 -m pycc tests/native_return.c -o native_return
+./native_return
+```
+
+Other modes:
+
+```sh
+python3 -m pycc -E program.c          # preprocessed source
+python3 -m pycc --emit-c program.c    # optional intermediate C for debugging
+python3 -m pycc --frontend-only program.c
+python3 -m pycc -DDEBUG=1 -Iinclude program.c -c -o program.o
+```
+
+Use `-` as the input name to read from standard input.  Diagnostics use
+`file:line:column: error: message` formatting.  The native backend reports an
+error for unsupported constructs rather than delegating them to another
+compiler.
+
+## Implementation
+
+The pipeline is:
+
+1. **Preprocessor** — object-like and function-like macros, variadic macros,
+   stringization, token pasting, conditional inclusion, `#include`, `#undef`,
+   `#error`, and `#warning`.  Quoted local headers are recursively included.
+2. **Lexer and parser** — source-located tokens and a recursive-descent C
+   grammar, including complicated pointer/array/function declarators.
+3. **Semantic analyzer** — lexical scopes, typedefs and tags, function
+   signatures, lvalue/pointer/arithmetic checks, initializers, and returns.
+4. **Optimizer** — conservative constant folding that avoids implementation-
+   sensitive C overflow and signed arithmetic cases.
+5. **Native backend** — arm64 instruction generation and a pycc-owned Mach-O
+   object writer, including undefined symbols and `ARM64_RELOC_BRANCH26`
+   relocations for external calls.  The standard linker performs the final link.
+
+`--emit-c` is retained only as an optional intermediate-C debugging view.  It
+is not the native compilation path.
+
+## Currently supported native subset
+
+The native backend is deliberately bounded and is not yet a complete ISO C
+compiler.  It supports:
+
+- macOS arm64 object generation and standard-linker output;
+- scalar integer/pointer and double function definitions and prototypes;
+- automatic and static locals, global data, aggregates, arrays, and string data;
+- integer and double constants, casts, `sizeof`, and aggregate initialization;
+- arithmetic, division/remainder, shifts, bitwise operators, comparisons,
+  logical operators, conditionals, and compound assignments;
+- assignments, addresses, pointer dereference, member/subscript access, and
+  increment/decrement;
+- blocks, returns, `if`, loops, `switch`, `goto`, `break`, and `continue`;
+- direct, indirect, and declared external calls, including function pointers,
+  GOT addresses, and Darwin arm64 variadic stack arguments.
+
+The native backend still does **not** implement complete system-header parsing,
+32-bit `float`/`long double` semantics, calls with more than eight total
+arguments, every aggregate ABI case, or the full C/C23 grammar.  The broader C
+frontend can parse and check many more constructs, and `--emit-c` remains an
+optional intermediate-C debugging view.
+
+## Building cJSON
+
+```sh
+targets/build_cjson.sh
+targets/cJSON/build-pycc/cjson_test
+```
+
+The script compiles `cJSON.c`, `cJSON_Utils.c`, and `test.c` with pycc and links
+the objects with `ld`.  The resulting test program returns zero and prints the
+cJSON demonstration JSON.
+
+## Reference drafts
+
+Freely available WG14 drafts are in `reference/`:
+
+- `n3998-c2y-working-draft.pdf` — latest full C202y working draft found, N3998;
+- `n3220-c23-working-draft.pdf` — ISO/IEC 9899:2024 working draft N3220;
+- `n3096-c23-draft.pdf` — C23 working draft N3096;
+- `n1570-c11-draft.pdf` — C11 committee draft N1570.
+
+The official ISO standard itself is paywalled; these are freely distributed
+working drafts from <https://www.open-std.org/jtc1/sc22/wg14/www/docs/>.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+The suite separates broad frontend validation from native end-to-end tests.
+Native tests compile and run programs using only pycc and the standard linker.
+
+## Project porting status
+
+`targets/PORTING.md` records the successful native cJSON build and run.  The
+larger libpng, curl, SQLite, and Linux targets are not claimed as completed
+native ports; they require further backend and header-support work.

@@ -1,0 +1,857 @@
+"""Semantic analysis: scopes, types, declarations, and expression checking."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from .ast import (Declaration, Expr, Field, FunctionDef, Init, Param, Program,
+                  Stmt, Type)
+from .errors import CompileError, SourceLocation
+from .parser import decl_name
+
+
+INTEGER_KINDS = {"bool", "char", "short", "int", "long", "long_long", "enum"}
+ARITHMETIC_KINDS = INTEGER_KINDS | {"float", "double", "long_double",
+                                      "float_complex", "double_complex", "long_double_complex",
+                                      "float_imaginary", "double_imaginary", "long_double_imaginary"}
+
+
+def pointer_to(element: Type, qualifiers=()) -> Type:
+    return Type("pointer", element=element, qualifiers=tuple(qualifiers))
+
+
+def function_type(return_type: Type, params: list[Type] | None = None,
+                  variadic: bool = False, unspecified: bool = False) -> Type:
+    return Type("function", return_type=return_type,
+                params=params if params is not None else ([] if not unspecified else None),
+                variadic=variadic, unspecified=unspecified)
+
+
+@dataclass
+class Symbol:
+    name: str
+    type: Type
+    kind: str = "variable"  # variable, function, typedef, enum_constant
+    value: int | None = None
+    storage: tuple[str, ...] = ()
+
+
+class Checker:
+    def __init__(self, program: Program, filename: str = "<input>"):
+        self.program = program
+        self.filename = filename
+        self.scopes: list[dict[str, Symbol]] = [{}]
+        self.typedefs: list[dict[str, Type]] = [{}]
+        self.tags: list[dict[str, Type]] = [{}]
+        self.function_stack: list[Type] = []
+        self.loop_depth = 0
+        self.switch_depth = 0
+        self._install_builtins()
+
+    def error(self, message: str, node=None):
+        line = getattr(node, "line", 1)
+        column = getattr(node, "column", 1)
+        raise CompileError(message, SourceLocation(self.filename, line, column))
+
+    def _install_builtins(self) -> None:
+        # Standard typedefs which are commonly used without parsing their header.
+        integer_types = {
+            "size_t": Type("long", signed=False), "ssize_t": Type("long", signed=True),
+            "ptrdiff_t": Type("long", signed=True), "intptr_t": Type("long", signed=True),
+            "uintptr_t": Type("long", signed=False), "intmax_t": Type("long_long", signed=True),
+            "uintmax_t": Type("long_long", signed=False),
+        }
+        for bits in (8, 16, 32, 64):
+            kind = {8: "char", 16: "short", 32: "int", 64: "long"}[bits]
+            integer_types[f"int{bits}_t"] = Type(kind, signed=True)
+            integer_types[f"uint{bits}_t"] = Type(kind, signed=False)
+        for name, typ in integer_types.items():
+            self.typedefs[0][name] = typ
+        for name in ("wchar_t", "wint_t", "sigset_t"):
+            self.typedefs[0][name] = Type("int", signed=True)
+        for name in ("mbstate_t", "fpos_t", "div_t", "ldiv_t", "lldiv_t", "siginfo_t",
+                     "ucontext_t", "regmatch_t", "regex_t", "DIR", "glob_t", "wordexp_t",
+                     "pthread_attr_t", "pthread_barrier_t", "sem_t", "aio_addr", "aio_cb",
+                     "stat", "timespec", "timeval", "timezone", "jmp_buf", "sigjmp_buf"):
+            self.typedefs[0][name] = Type("struct", name=name)
+        for name in ("FILE", "tm"):
+            self.typedefs[0][name] = Type("struct", name=name)
+        for name in ("va_list", "__builtin_va_list"):
+            self.typedefs[0][name] = pointer_to(Type("void"))
+        for name in ("time_t", "clock_t", "off_t", "pid_t", "mode_t", "dev_t",
+                     "ino_t", "nlink_t", "uid_t", "gid_t", "socklen_t", "sa_family_t",
+                     "pthread_t", "pthread_mutex_t", "pthread_mutexattr_t", "pthread_cond_t",
+                     "pthread_condattr_t", "pthread_rwlock_t", "pthread_key_t", "pthread_once_t"):
+            self.typedefs[0][name] = Type("long", signed=True)
+        for name in ("int_least8_t", "int_fast8_t"):
+            self.typedefs[0][name] = Type("char", signed=True)
+        for name in ("uint_least8_t", "uint_fast8_t"):
+            self.typedefs[0][name] = Type("char", signed=False)
+        for name in ("int_least16_t", "int_fast16_t", "int_least32_t", "int_fast32_t", "int_least64_t", "int_fast64_t"):
+            self.typedefs[0][name] = Type("long", signed=True)
+        for name in ("uint_least16_t", "uint_fast16_t", "uint_least32_t", "uint_fast32_t", "uint_least64_t", "uint_fast64_t"):
+            self.typedefs[0][name] = Type("long", signed=False)
+
+        void = Type("void")
+        char_ptr = pointer_to(Type("char"))
+        void_ptr = pointer_to(void)
+        int_type = Type("int", signed=True)
+        long_type = Type("long", signed=True)
+        ulong_type = Type("long", signed=False)
+        double_type = Type("double")
+        # name: (return type, parameter types, variadic)
+        signatures: dict[str, tuple[Type, list[Type] | None, bool]] = {
+            "printf": (int_type, [char_ptr], True), "fprintf": (int_type, [void_ptr, char_ptr], True),
+            "sprintf": (int_type, [char_ptr, char_ptr], True), "snprintf": (int_type, [char_ptr, ulong_type, char_ptr], True),
+            "puts": (int_type, [char_ptr], False), "putchar": (int_type, [int_type], False),
+            "fputs": (int_type, [char_ptr, void_ptr], False), "fputc": (int_type, [int_type, void_ptr], False),
+            "scanf": (int_type, [char_ptr], True), "fscanf": (int_type, [void_ptr, char_ptr], True),
+            "sscanf": (int_type, [char_ptr, char_ptr], True), "perror": (void, [char_ptr], False),
+            "malloc": (void_ptr, [ulong_type], False), "calloc": (void_ptr, [ulong_type, ulong_type], False),
+            "realloc": (void_ptr, [void_ptr, ulong_type], False), "free": (void, [void_ptr], False),
+            "abort": (void, [], False), "exit": (void, [int_type], False), "_Exit": (void, [int_type], False),
+            "atoi": (int_type, [char_ptr], False), "atol": (long_type, [char_ptr], False),
+            "atoll": (Type("long_long", signed=True), [char_ptr], False),
+            "strtol": (long_type, [char_ptr, pointer_to(pointer_to(Type("char"))), int_type], False),
+            "strtoul": (ulong_type, [char_ptr, pointer_to(pointer_to(Type("char"))), int_type], False),
+            "strtod": (double_type, [char_ptr, pointer_to(pointer_to(Type("char")))], False),
+            "getenv": (char_ptr, [char_ptr], False), "system": (int_type, [char_ptr], False),
+            "strlen": (ulong_type, [char_ptr], False), "strcmp": (int_type, [char_ptr, char_ptr], False),
+            "strncmp": (int_type, [char_ptr, char_ptr, ulong_type], False),
+            "strcpy": (char_ptr, [char_ptr, char_ptr], False), "strncpy": (char_ptr, [char_ptr, char_ptr, ulong_type], False),
+            "strcat": (char_ptr, [char_ptr, char_ptr], False), "strncat": (char_ptr, [char_ptr, char_ptr, ulong_type], False),
+            "strchr": (char_ptr, [char_ptr, int_type], False), "strrchr": (char_ptr, [char_ptr, int_type], False),
+            "strstr": (char_ptr, [char_ptr, char_ptr], False), "strdup": (char_ptr, [char_ptr], False),
+            "memcpy": (void_ptr, [void_ptr, void_ptr, ulong_type], False),
+            "memmove": (void_ptr, [void_ptr, void_ptr, ulong_type], False),
+            "memset": (void_ptr, [void_ptr, int_type, ulong_type], False),
+            "memcmp": (int_type, [void_ptr, void_ptr, ulong_type], False),
+            "fopen": (void_ptr, [char_ptr, char_ptr], False), "fclose": (int_type, [void_ptr], False),
+            "fread": (ulong_type, [void_ptr, ulong_type, ulong_type, void_ptr], False),
+            "fwrite": (ulong_type, [void_ptr, ulong_type, ulong_type, void_ptr], False),
+            "fgets": (char_ptr, [char_ptr, int_type, void_ptr], False),
+            "fputs": (int_type, [char_ptr, void_ptr], False),
+            "remove": (int_type, [char_ptr], False), "rename": (int_type, [char_ptr, char_ptr], False),
+            "fseek": (int_type, [void_ptr, long_type, int_type], False),
+            "ftell": (long_type, [void_ptr], False), "rewind": (void, [void_ptr], False),
+            "fflush": (int_type, [void_ptr], False), "feof": (int_type, [void_ptr], False),
+            "ferror": (int_type, [void_ptr], False), "clearerr": (void, [void_ptr], False),
+            "sqrt": (double_type, [double_type], False), "fabs": (double_type, [double_type], False),
+            "pow": (double_type, [double_type, double_type], False),
+            "sin": (double_type, [double_type], False), "cos": (double_type, [double_type], False),
+            "tan": (double_type, [double_type], False), "exp": (double_type, [double_type], False),
+            "log": (double_type, [double_type], False), "log10": (double_type, [double_type], False),
+            "floor": (double_type, [double_type], False), "ceil": (double_type, [double_type], False),
+            "time": (long_type, [pointer_to(long_type)], False),
+            "clock": (long_type, [], False), "difftime": (double_type, [long_type, long_type], False),
+            "qsort": (void, None, True), "bsearch": (void_ptr, None, True),
+            "rand": (int_type, [], False), "srand": (void, [Type("int", signed=False)], False),
+            "abs": (int_type, [int_type], False), "labs": (long_type, [long_type], False),
+            "tolower": (int_type, [int_type], False), "toupper": (int_type, [int_type], False),
+            "isspace": (int_type, [int_type], False), "isdigit": (int_type, [int_type], False),
+            "isalpha": (int_type, [int_type], False), "isalnum": (int_type, [int_type], False),
+            "isupper": (int_type, [int_type], False), "islower": (int_type, [int_type], False),
+            "isxdigit": (int_type, [int_type], False), "isprint": (int_type, [int_type], False),
+            "iscntrl": (int_type, [int_type], False), "ispunct": (int_type, [int_type], False),
+            "isgraph": (int_type, [int_type], False),
+            "pthread_create": (int_type, None, True), "pthread_join": (int_type, None, True),
+            "pthread_mutex_init": (int_type, None, True), "pthread_mutex_destroy": (int_type, None, True),
+            "pthread_mutex_lock": (int_type, None, True), "pthread_mutex_unlock": (int_type, None, True),
+        }
+        for name, (result, params, variadic) in signatures.items():
+            self.scopes[0][name] = Symbol(name, function_type(result, params, variadic,
+                                                               unspecified=params is None), "function")
+        for name in ("__builtin_va_start", "__builtin_va_end", "__builtin_va_copy"):
+            self.scopes[0][name] = Symbol(name, function_type(void, None, unspecified=True), "function")
+        self.scopes[0]["__assert_fail"] = Symbol(
+            "__assert_fail", function_type(void, [char_ptr, char_ptr, Type("int", signed=False), char_ptr], variadic=True), "function")
+        self.scopes[0]["__assert_rtn"] = Symbol(
+            "__assert_rtn", function_type(void, [char_ptr, char_ptr, Type("int", signed=True), char_ptr], variadic=False), "function")
+        self.scopes[0]["__func__"] = Symbol("__func__", char_ptr, "variable")
+        for name in ("stdin", "stdout", "stderr"):
+            self.scopes[0][name] = Symbol(name, void_ptr, "variable")
+        self.scopes[0]["errno"] = Symbol("errno", int_type, "variable")
+        for name in ("optind", "opterr", "optopt", "daylight"):
+            self.scopes[0][name] = Symbol(name, int_type, "variable")
+        for name in ("optarg", "tzname", "environ"):
+            self.scopes[0][name] = Symbol(name, char_ptr, "variable")
+        self.scopes[0]["timezone"] = Symbol("timezone", long_type, "variable")
+        for name, value in {"EXIT_SUCCESS": 0, "EXIT_FAILURE": 1, "EOF": -1,
+                            "SEEK_SET": 0, "SEEK_CUR": 1, "SEEK_END": 2,
+                            "RAND_MAX": 2147483647}.items():
+            self.scopes[0][name] = Symbol(name, int_type, "enum_constant", value)
+
+    # ---- scopes and types ---------------------------------------------
+    def lookup(self, name: str) -> Symbol | None:
+        for scope in reversed(self.scopes):
+            if name in scope:
+                return scope[name]
+        return None
+
+    def lookup_typedef(self, name: str) -> Type | None:
+        for scope in reversed(self.typedefs):
+            if name in scope:
+                return scope[name]
+        return None
+
+    def lookup_tag(self, name: str) -> Type | None:
+        for scope in reversed(self.tags):
+            if name in scope:
+                return scope[name]
+        return None
+
+    def resolve_type(self, typ: Type | None) -> Type | None:
+        if typ is None:
+            return None
+        if typ.kind == "typedef":
+            name = typ.typedef_name or typ.name or ""
+            resolved = self.lookup_typedef(name)
+            if resolved is None:
+                self.error(f"unknown typedef name '{name}'", typ)
+            return self.resolve_type(resolved)
+        if typ.kind == "pointer":
+            result = typ.copy()
+            result.element = self.resolve_type(typ.element)
+            return result
+        if typ.kind == "array":
+            result = typ.copy()
+            result.element = self.resolve_type(typ.element)
+            return result
+        if typ.kind == "function":
+            result = typ.copy()
+            result.return_type = self.resolve_type(typ.return_type)
+            result.params = [self.resolve_type(p) for p in (typ.params or [])] if typ.params is not None else None
+            return result
+        if typ.kind in {"struct", "union"} and typ.fields is not None:
+            result = typ.copy()
+            result.fields = []
+            for field in typ.fields or []:
+                result.fields.append(Field(field.name, self.resolve_type(field.type), field.declarator,
+                                           field.line, field.column))
+            if typ.name:
+                existing = self.lookup_tag(typ.name)
+                if existing is not None and existing is not typ and existing.fields is None:
+                    self.tags[-1][typ.name] = result
+                elif typ.name:
+                    self.tags[-1][typ.name] = result
+            return result
+        if typ.kind == "enum" and typ.values is not None:
+            result = typ.copy()
+            if typ.name:
+                self.tags[-1][typ.name] = result
+            return result
+        return typ
+
+    def declare(self, symbol: Symbol, node=None, global_scope: bool = False) -> None:
+        scope = self.scopes[-1]
+        if symbol.name in scope and symbol.kind != "function":
+            old = scope[symbol.name]
+            compatible_redeclaration = (
+                old.kind == "variable" and symbol.kind == "variable" and
+                self.compatible(old.type, symbol.type) and
+                (global_scope or "extern" in old.storage or "extern" in symbol.storage)
+            )
+            if not compatible_redeclaration:
+                self.error(f"redeclaration of '{symbol.name}'", node)
+            return
+        if symbol.kind == "function" and symbol.name in scope:
+            old = scope[symbol.name]
+            if old.kind != "function" or not self.compatible(old.type, symbol.type):
+                self.error(f"conflicting declaration of '{symbol.name}'", node)
+            return
+        scope[symbol.name] = symbol
+
+    def declare_typedef(self, name: str, typ: Type, node=None) -> None:
+        if name in self.typedefs[-1]:
+            if self.compatible(self.typedefs[-1][name], typ):
+                return
+            self.error(f"redeclaration of typedef '{name}'", node)
+        self.typedefs[-1][name] = typ
+
+    def compatible(self, left: Type | None, right: Type | None) -> bool:
+        left = self.resolve_type(left)
+        right = self.resolve_type(right)
+        if left is None or right is None:
+            return True
+        if left.kind == right.kind:
+            if left.kind in {"void", "bool", "char", "short", "int", "long", "long_long",
+                             "float", "double", "long_double"}:
+                return left.signed == right.signed or left.kind in {"void", "bool", "float", "double", "long_double"}
+            if left.kind in {"pointer"}:
+                return self.compatible(left.element, right.element)
+            if left.kind == "array":
+                return self.compatible(left.element, right.element)
+            if left.kind == "function":
+                return self.compatible(left.return_type, right.return_type)
+            if left.kind in {"struct", "union", "enum"}:
+                return left.name == right.name or left is right
+            return True
+        if left.kind == "array" and right.kind == "pointer":
+            return self.compatible(left.element, right.element)
+        if right.kind == "array" and left.kind == "pointer":
+            return self.compatible(left.element, right.element)
+        if left.kind == "pointer" and right.kind == "pointer":
+            return True
+        if left.kind == "pointer" and right.kind == "void":
+            return True
+        if right.kind == "pointer" and left.kind == "void":
+            return True
+        if left.kind in ARITHMETIC_KINDS and right.kind in ARITHMETIC_KINDS:
+            return True
+        return False
+
+    # ---- program and declarations -------------------------------------
+    def check(self) -> Program:
+        for external in self.program.externals:
+            if isinstance(external, FunctionDef):
+                self.check_function(external)
+            elif isinstance(external, Declaration):
+                self.check_declaration(external, global_scope=True)
+            elif isinstance(external, Stmt):
+                self.check_statement(external)
+            else:
+                self.error("unsupported top-level declaration", external)
+        return self.program
+
+    def constant_integer(self, expression: Expr) -> int:
+        from .optimizer import number_value
+        kind = expression.kind
+        if kind == "constant":
+            value = number_value(expression.value)
+            if isinstance(value, int):
+                return value
+        elif kind == "name":
+            symbol = self.lookup(expression.value)
+            if symbol is not None and symbol.value is not None:
+                return symbol.value
+        elif kind == "unary":
+            value = self.constant_integer(expression.children[0])
+            op = expression.value
+            if op == "+": return value
+            if op == "-": return -value
+            if op == "~": return ~value
+            if op == "!": return int(not value)
+        elif kind == "binary":
+            left = self.constant_integer(expression.children[0])
+            right = self.constant_integer(expression.children[1])
+            op = expression.value
+            if op == "+": return left + right
+            if op == "-": return left - right
+            if op == "*": return left * right
+            if op == "/" and right: return int(left / right)
+            if op == "%" and right: return left - int(left / right) * right
+            if op == "<<": return left << right
+            if op == ">>": return left >> right
+            if op == "&": return left & right
+            if op == "|": return left | right
+            if op == "^": return left ^ right
+            if op == "==": return int(left == right)
+            if op == "!=": return int(left != right)
+            if op == "<": return int(left < right)
+            if op == "<=": return int(left <= right)
+            if op == ">": return int(left > right)
+            if op == ">=": return int(left >= right)
+            if op == "&&": return int(bool(left) and bool(right))
+            if op == "||": return int(bool(left) or bool(right))
+        elif kind == "cast":
+            return self.constant_integer(expression.children[0])
+        elif kind == "conditional":
+            condition = self.constant_integer(expression.children[0])
+            return self.constant_integer(expression.children[1] if condition else expression.children[2])
+        self.error("expression is not an integer constant", expression)
+        raise AssertionError
+
+    def register_enum(self, base: Type, node) -> None:
+        current = 0
+        for name, expression in base.values or []:
+            if expression is not None:
+                self.check_expr(expression)
+                current = self.constant_integer(expression)
+            self.declare(Symbol(name, base, "enum_constant", current), node)
+            current += 1
+
+    def check_declaration(self, declaration: Declaration, global_scope: bool = False) -> None:
+        base = self.resolve_type(declaration.spec.base)
+        if not declaration.declarators:
+            if base and base.kind in {"struct", "union", "enum"} and base.name:
+                self.tags[-1][base.name] = base
+            if base and base.kind == "enum" and base.values is not None:
+                self.register_enum(base, declaration)
+            return
+        if base and base.kind == "enum" and base.values is not None:
+            self.register_enum(base, declaration)
+        for declarator, initializer in zip(declaration.declarators, declaration.initializers):
+            name = decl_name(declarator)
+            typ = self.resolve_type(declarator.resolved_type)
+            if typ is None:
+                typ = self.resolve_type(base)
+            if "typedef" in declaration.spec.storage:
+                if not name:
+                    self.error("typedef requires a name", declaration)
+                self.declare_typedef(name, typ, declaration)
+                continue
+            if not name:
+                # Anonymous struct/union fields and abstract declarations are
+                # accepted by the parser; there is no symbol to install.
+                continue
+            kind = "function" if typ.kind == "function" else "variable"
+            symbol = Symbol(name, typ, kind, storage=tuple(declaration.spec.storage))
+            self.declare(symbol, declarator, global_scope=global_scope)
+            declarator.symbol = self.lookup(name) or symbol
+            if initializer is not None and kind != "function":
+                self.check_initializer(initializer, typ)
+
+    def check_function(self, function: FunctionDef) -> None:
+        function_type = self.resolve_type(function.declarator.resolved_type)
+        if function_type is None or function_type.kind != "function":
+            self.error(f"'{function.name}' is not a function definition", function)
+        self.declare(Symbol(function.name, function_type, "function",
+                            storage=tuple(function.spec.storage)), function)
+        self.function_stack.append(function_type)
+        self.scopes.append({})
+        self.typedefs.append({})
+        self.tags.append({})
+        for param in function.params:
+            param.type = self.resolve_type(param.type)
+            if param.name:
+                symbol = Symbol(param.name, param.type, "variable")
+                self.declare(symbol, param)
+                param.symbol = self.lookup(param.name) or symbol
+        self.check_statement(function.body)
+        self.tags.pop()
+        self.typedefs.pop()
+        self.scopes.pop()
+        self.function_stack.pop()
+
+    def check_statement(self, statement: Stmt) -> None:
+        kind = statement.kind
+        if kind == "empty":
+            return
+        if kind == "expr":
+            self.check_expr(statement.children[0])
+            return
+        if kind == "block":
+            self.scopes.append({})
+            self.typedefs.append({})
+            self.tags.append({})
+            for child in statement.children:
+                if isinstance(child, Declaration):
+                    self.check_declaration(child)
+                else:
+                    self.check_statement(child)
+            self.tags.pop()
+            self.typedefs.pop()
+            self.scopes.pop()
+            return
+        if kind == "if":
+            self.check_scalar(statement.children[0], "if condition")
+            self.check_statement(statement.children[1])
+            if len(statement.children) > 2:
+                self.check_statement(statement.children[2])
+            return
+        if kind in {"while", "do"}:
+            if kind == "while":
+                condition, body = statement.children
+            else:
+                body, condition = statement.children
+            self.check_scalar(condition, "loop condition")
+            self.loop_depth += 1
+            self.check_statement(body)
+            self.loop_depth -= 1
+            return
+        if kind == "for":
+            self.scopes.append({})
+            self.typedefs.append({})
+            self.tags.append({})
+            init, condition, increment, body = statement.children
+            if isinstance(init, Declaration):
+                self.check_declaration(init)
+            elif init is not None:
+                self.check_expr(init)
+            if condition is not None:
+                self.check_scalar(condition, "for condition")
+            if increment is not None:
+                self.check_expr(increment)
+            self.loop_depth += 1
+            self.check_statement(body)
+            self.loop_depth -= 1
+            self.tags.pop()
+            self.typedefs.pop()
+            self.scopes.pop()
+            return
+        if kind == "switch":
+            self.check_scalar(statement.children[0], "switch condition")
+            self.switch_depth += 1
+            self.check_statement(statement.children[1])
+            self.switch_depth -= 1
+            return
+        if kind in {"case", "default", "label"}:
+            if kind == "case":
+                self.check_expr(statement.children[0])
+            if statement.children and (kind != "case" or len(statement.children) > 1):
+                self.check_statement(statement.children[-1])
+            return
+        if kind == "goto":
+            return
+        if kind == "return":
+            if not self.function_stack:
+                self.error("return outside a function", statement)
+            return_type = self.function_stack[-1].return_type
+            if statement.children:
+                value_type = self.check_expr(statement.children[0])
+                if return_type.kind == "void":
+                    self.error("return with a value in a void function", statement)
+                elif not self.assignment_compatible(return_type, value_type):
+                    self.error(f"incompatible return type: expected {return_type}, got {value_type}", statement)
+            elif return_type.kind != "void":
+                self.error("non-void function must return a value", statement)
+            return
+        if kind == "break":
+            if self.loop_depth == 0 and self.switch_depth == 0:
+                self.error("break outside a loop or switch", statement)
+            return
+        if kind == "continue":
+            if self.loop_depth == 0:
+                self.error("continue outside a loop", statement)
+            return
+        if kind == "static_assert":
+            value = self.check_expr(statement.children[0])
+            if not value:
+                self.error("invalid static assertion", statement)
+            return
+        self.error(f"unsupported statement '{kind}'", statement)
+
+    # ---- expressions ---------------------------------------------------
+    def find_field(self, base: Type, name: str) -> Field | None:
+        if base.fields is None and base.name:
+            base = self.lookup_tag(base.name) or base
+        for field in base.fields or []:
+            if field.name == name:
+                return field
+            if field.name == "<anonymous>":
+                nested = self.find_field(field.type, name)
+                if nested is not None:
+                    return nested
+        return None
+
+    def check_scalar(self, expression: Expr, description: str) -> Type:
+        typ = self.check_expr(expression)
+        if not self.is_scalar(typ):
+            self.error(f"{description} must have scalar type", expression)
+        return typ
+
+    @staticmethod
+    def is_scalar(typ: Type | None) -> bool:
+        return typ is not None and (typ.kind in ARITHMETIC_KINDS or typ.kind in {"pointer", "function"})
+
+    @staticmethod
+    def is_integer(typ: Type | None) -> bool:
+        return typ is not None and typ.kind in INTEGER_KINDS
+
+    def is_lvalue(self, expression: Expr) -> bool:
+        if expression.kind == "name":
+            symbol = self.lookup(expression.value)
+            return symbol is not None and symbol.kind == "variable"
+        return expression.kind in {"unary", "subscript", "member", "compound_literal"} and \
+            (expression.kind != "unary" or expression.value == "*")
+
+    def check_initializer(self, initializer: Init, typ: Type | None) -> None:
+        typ = self.resolve_type(typ)
+        if initializer.value is not None:
+            value_type = self.check_expr(initializer.value)
+            if initializer.value.kind == "string" and typ and typ.kind == "array":
+                return
+            if typ and not self.assignment_compatible(typ, value_type):
+                self.error(f"cannot initialize {typ} with {value_type}", initializer.value)
+            return
+        # Brace initialization of an aggregate.  Check each supplied element;
+        # the system C backend performs the final layout and missing-initializer
+        # checks using the generated declaration.
+        element_type = None
+        if typ and typ.kind == "array":
+            element_type = typ.element
+        elif typ and typ.kind in {"struct", "union"} and typ.fields:
+            element_type = typ.fields[0].type if typ.fields else None
+        for child in initializer.children:
+            child_type = element_type
+            if typ and typ.kind in {"struct", "union"} and typ.fields and child.designators:
+                for designator, value in child.designators:
+                    if designator == "field":
+                        field = next((f for f in typ.fields if f.name == value), None)
+                        if field is None:
+                            self.error(f"no field named '{value}' in {typ}", child)
+                        child_type = field.type
+            self.check_initializer(child, child_type)
+
+    def assignment_compatible(self, target: Type, value: Type) -> bool:
+        target = self.resolve_type(target)
+        value = self.resolve_type(value)
+        if target is None or value is None:
+            return True
+        if target.kind == "array" and value.kind == "pointer":
+            return self.compatible(target.element, value.element)
+        if target.kind == "pointer" and value.kind == "function":
+            return bool(target.element and target.element.kind == "function" and
+                        self.compatible(target.element.return_type, value.return_type))
+        if target.kind == "function" and value.kind == "pointer":
+            return bool(value.element and value.element.kind == "function" and
+                        self.compatible(target.return_type, value.element.return_type))
+        if target.kind == "pointer" and value.kind == "array":
+            if target.element and target.element.kind == "void":
+                return True
+            return self.compatible(target.element, value.element)
+        if target.kind == "pointer" and value.kind == "pointer":
+            if target.element and target.element.kind == "void" or value.element and value.element.kind == "void":
+                return True
+            return self.compatible(target, value)
+        if target.kind == "pointer" and value.kind in INTEGER_KINDS:
+            # Null pointer constant; non-zero integer pointers are accepted as a
+            # C extension and diagnosed by the backend when appropriate.
+            return True
+        if target.kind in ARITHMETIC_KINDS and value.kind in ARITHMETIC_KINDS:
+            return True
+        return self.compatible(target, value)
+
+    def check_expr(self, expression: Expr) -> Type:
+        kind = expression.kind
+        result: Type | None = None
+        if kind == "constant":
+            text = expression.value
+            is_char = text.startswith("'") or (len(text) > 1 and text[0] in "uUL" and "'" in text)
+            numeric = re.sub(r"[uUlLfF]+$", "", text)
+            is_hex = numeric.lower().startswith("0x")
+            is_float = not is_char and (
+                (not is_hex and re.search(r"[.eE]", numeric)) or
+                (is_hex and re.search(r"[pP]", numeric)) or
+                (not is_hex and re.search(r"[fF]$", text)) or
+                (is_hex and re.search(r"[pP]", text) and re.search(r"[fF]$", text)) or
+                (not is_hex and re.search(r"[lL]$", text) and re.search(r"[.eE]", numeric)) or
+                (is_hex and re.search(r"[pP]", text) and re.search(r"[lL]$", text))
+            )
+            if is_char:
+                result = Type("int", signed=True)
+            elif is_float:
+                result = Type("float" if re.search(r"[fF]$", text) else
+                              "long_double" if re.search(r"[lL]$", text) else "double")
+            else:
+                unsigned = bool(re.search(r"[uU]", text))
+                long_long = bool(re.search(r"[lL]{2}", text, re.I))
+                is_long = bool(re.search(r"[lL]", text, re.I))
+                result = Type("long_long" if long_long else "long" if is_long else "int",
+                              signed=not unsigned)
+        elif kind == "string":
+            result = pointer_to(Type("char"))
+        elif kind == "name":
+            symbol = self.lookup(expression.value)
+            if symbol is None:
+                if self.program.includes and expression.value.isupper():
+                    # Macros such as INT_MAX and O_RDONLY are defined by the
+                    # system header retained in the generated translation unit.
+                    result = Type("int", signed=True)
+                    expression.extra["type"] = result
+                    return result
+                self.error(f"use of undeclared identifier '{expression.value}'", expression)
+            result = symbol.type
+            expression.extra["symbol"] = symbol
+            if symbol.kind == "function":
+                # Function names decay to pointers in most expression contexts;
+                # retaining function type makes calls and &function convenient.
+                result = symbol.type
+        elif kind == "unary":
+            op = expression.value
+            operand = self.check_expr(expression.children[0])
+            if op == "&":
+                address_symbol = self.lookup(expression.children[0].value) if expression.children[0].kind == "name" else None
+                function_address = address_symbol is not None and address_symbol.kind == "function"
+                if not self.is_lvalue(expression.children[0]) and not function_address:
+                    self.error("address of a non-lvalue", expression)
+                result = pointer_to(operand)
+            elif op == "*":
+                external_call = (expression.children[0].kind == "call" and
+                                 expression.children[0].children[0].kind == "name" and
+                                 self.lookup(expression.children[0].children[0].value) is None and
+                                 self.program.includes)
+                if operand.kind != "pointer" and not external_call:
+                    self.error("indirection requires pointer operand", expression)
+                result = operand.element if operand.kind == "pointer" else pointer_to(Type("void"))
+            elif op in {"+", "-", "~"}:
+                if not self.is_scalar(operand) or op == "~" and not self.is_integer(operand):
+                    self.error(f"invalid operand to unary '{op}'", expression)
+                result = operand
+            elif op == "!":
+                if not self.is_scalar(operand):
+                    self.error("logical negation requires scalar operand", expression)
+                result = Type("int", signed=True)
+            elif op in {"++", "--"}:
+                if not self.is_lvalue(expression.children[0]) or not self.is_scalar(operand):
+                    self.error("increment/decrement requires a scalar lvalue", expression)
+                result = operand
+        elif kind == "postfix":
+            operand = self.check_expr(expression.children[0])
+            if not self.is_lvalue(expression.children[0]) or not self.is_scalar(operand):
+                self.error("postfix increment/decrement requires a scalar lvalue", expression)
+            result = operand
+        elif kind == "binary":
+            op = expression.value
+            left = self.check_expr(expression.children[0])
+            right = self.check_expr(expression.children[1])
+            if op == ",":
+                result = right
+            elif op in {"&&", "||"}:
+                if not self.is_scalar(left) or not self.is_scalar(right):
+                    self.error("logical operands must have scalar type", expression)
+                result = Type("int", signed=True)
+            elif op in {"==", "!=", "<", "<=", ">", ">="}:
+                if not self.is_scalar(left) or not self.is_scalar(right):
+                    self.error(f"invalid operands to '{op}'", expression)
+                result = Type("int", signed=True)
+            elif op in {"+", "-"} and (left.kind == "pointer" or right.kind == "pointer"):
+                if op == "+" and left.kind == "pointer" and self.is_integer(right):
+                    result = left
+                elif op == "+" and right.kind == "pointer" and self.is_integer(left):
+                    result = right
+                elif op == "-" and left.kind == "pointer" and self.is_integer(right):
+                    result = left
+                elif op == "-" and left.kind == "pointer" and right.kind == "pointer":
+                    result = Type("long", signed=True)
+                else:
+                    self.error(f"invalid pointer arithmetic for '{op}'", expression)
+            elif op in {"*", "/", "%", "&", "|", "^", "<<", ">>"}:
+                if not self.is_scalar(left) or not self.is_scalar(right):
+                    self.error(f"invalid operands to '{op}'", expression)
+                if op in {"%", "&", "|", "^", "<<", ">>"} and (not self.is_integer(left) or not self.is_integer(right)):
+                    self.error(f"integer operands required for '{op}'", expression)
+                result = self.usual_arithmetic(left, right)
+            else:
+                if not self.is_scalar(left) or not self.is_scalar(right):
+                    self.error(f"invalid operands to '{op}'", expression)
+                result = self.usual_arithmetic(left, right)
+        elif kind == "assign":
+            left = self.check_expr(expression.children[0])
+            right = self.check_expr(expression.children[1])
+            if not self.is_lvalue(expression.children[0]):
+                self.error("left side of assignment is not a lvalue", expression)
+            if expression.value != "=" and not self.is_scalar(left):
+                self.error("compound assignment requires scalar type", expression)
+            if not self.assignment_compatible(left, right):
+                self.error(f"incompatible assignment: {left} = {right}", expression)
+            result = left
+        elif kind == "conditional":
+            self.check_scalar(expression.children[0], "conditional expression")
+            yes = self.check_expr(expression.children[1])
+            no = self.check_expr(expression.children[2])
+            result = self.usual_arithmetic(yes, no) if self.is_scalar(yes) and self.is_scalar(no) else yes
+        elif kind == "call":
+            callee_node = expression.children[0]
+            external_callee = (
+                callee_node.kind == "name" and self.lookup(callee_node.value) is None and
+                self.program.includes and not callee_node.value.isupper()
+            )
+            if external_callee:
+                # The real declaration is supplied by a retained system header.
+                # Use int as a conservative fallback for semantic context; the
+                # backend validates the actual prototype and call.
+                for arg in expression.children[1:]:
+                    self.check_expr(arg)
+                result = Type("int", signed=True)
+                expression.extra["type"] = result
+                return result
+            callee = self.check_expr(callee_node)
+            args = [self.check_expr(arg) for arg in expression.children[1:]]
+            function = callee
+            if function.kind == "pointer" and function.element and function.element.kind == "function":
+                function = function.element
+            if function.kind != "function":
+                self.error("called object is not a function", expression)
+                result = Type("int", signed=True)
+            else:
+                result = function.return_type
+                params = function.params
+                if params is not None and not function.unspecified and not function.variadic and len(args) != len(params):
+                    self.error(f"function expects {len(params)} argument(s), got {len(args)}", expression)
+                if params is not None and not function.unspecified:
+                    for arg, param in zip(args, params):
+                        if not self.assignment_compatible(param, arg):
+                            self.error(f"incompatible function argument: expected {param}, got {arg}", expression)
+        elif kind == "subscript":
+            base = self.check_expr(expression.children[0])
+            index = self.check_expr(expression.children[1])
+            if base.kind == "array" and self.is_integer(index):
+                result = base.element
+            elif base.kind == "pointer" and self.is_integer(index):
+                result = base.element
+            elif index.kind == "pointer" and self.is_integer(base):
+                result = index.element
+            else:
+                self.error("subscript requires pointer/array and integer", expression)
+        elif kind == "member":
+            base = self.check_expr(expression.children[0])
+            external_member = (expression.children[0].kind == "call" and
+                               expression.children[0].children[0].kind == "name" and
+                               self.lookup(expression.children[0].children[0].value) is None and
+                               self.program.includes)
+            if external_member:
+                result = Type("int", signed=True)
+                expression.extra["type"] = result
+                return result
+            if expression.extra.get("arrow"):
+                if base.kind == "array":
+                    base = pointer_to(base.element)
+                if base.kind != "pointer" or base.element is None or base.element.kind not in {"struct", "union"}:
+                    self.error("-> requires pointer to struct or union", expression)
+                base = base.element
+            if base.kind not in {"struct", "union"}:
+                self.error("member access requires struct or union", expression)
+            if base.fields is None and base.name:
+                base = self.lookup_tag(base.name) or base
+            field = self.find_field(base, expression.value)
+            if field is None:
+                self.error(f"no member named '{expression.value}' in {base}", expression)
+            result = field.type
+        elif kind == "cast":
+            result = self.resolve_type(expression.value)
+            self.check_expr(expression.children[0])
+        elif kind in {"sizeof", "sizeof_type", "alignof", "alignof_type"}:
+            if kind.endswith("_type"):
+                self.resolve_type(expression.value)
+            else:
+                self.check_expr(expression.children[0])
+            result = Type("long", signed=False)
+        elif kind == "compound_literal":
+            result = self.resolve_type(expression.value)
+            initializer = expression.extra.get("initializer")
+            if initializer:
+                self.check_initializer(initializer, result)
+        elif kind == "offsetof":
+            self.resolve_type(expression.extra["type_name"])
+            result = Type("long", signed=False)
+        elif kind == "va_arg":
+            self.check_expr(expression.children[0])
+            result = self.resolve_type(expression.extra["type_name"])
+        elif kind == "generic":
+            controlling = self.check_expr(expression.children[0])
+            associations = expression.extra.get("associations", [])
+            selected = None
+            for index, (assoc_type, value_expr) in enumerate(associations):
+                value_type = self.check_expr(expression.children[index + 1])
+                if assoc_type is None:
+                    selected = (value_type, value_expr)
+                elif self.compatible(self.resolve_type(assoc_type), controlling):
+                    selected = (value_type, value_expr)
+            result = selected[0] if selected else controlling
+        else:
+            self.error(f"unsupported expression '{kind}'", expression)
+        expression.extra["type"] = result
+        return result
+
+    def usual_arithmetic(self, left: Type, right: Type) -> Type:
+        if left.kind == "pointer" or right.kind == "pointer":
+            return left if left.kind == "pointer" else right
+        rank = {"bool": 0, "char": 1, "short": 2, "int": 3, "long": 4,
+                "long_long": 5, "enum": 3, "float": 3, "double": 4, "long_double": 5,
+                "float_complex": 3, "double_complex": 4, "long_double_complex": 5,
+                "float_imaginary": 3, "double_imaginary": 4, "long_double_imaginary": 5}
+        if rank.get(left.kind, 3) >= rank.get(right.kind, 3):
+            return left
+        return right

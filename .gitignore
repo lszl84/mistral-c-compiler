@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.o
+*.s
+a.out
+.pytest_cache/
+targets/cJSON/build-pycc/
