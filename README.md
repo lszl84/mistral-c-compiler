@@ -1,7 +1,6 @@
 # pycc — ANSI C compiler project
 
-pycc is a work-in-progress ANSI C compiler written in Python, developed with AI
-assistance on macOS arm64. It preprocesses and parses C, performs semantic
+pycc is a work-in-progress ANSI C compiler written in Python, developed by Mistral 5 Nano running locally on Macbook Pro M3 Max 96GB RAM. It preprocesses and parses C, performs semantic
 analysis and optimization, and generates native macOS arm64 object files for
 linking with a standard linker.
 
