@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import datetime as _datetime
+from bisect import bisect_right
 import os
 import re
 import sys
@@ -69,6 +70,7 @@ class Preprocessor:
             "NULL": "((void *)0)", "EXIT_SUCCESS": "0", "EXIT_FAILURE": "1",
             "EOF": "(-1)", "SEEK_SET": "0", "SEEK_CUR": "1", "SEEK_END": "2",
             "RAND_MAX": "2147483647", "true": "1", "false": "0",
+            "errno": "(*(__error()))",
         }.items():
             self.macros[name] = self._object_macro(name, text)
         self.define_directive("va_start(ap, last) __builtin_va_start(ap, last)", 1)
@@ -131,7 +133,7 @@ class Preprocessor:
         m = re.match(r"[ \t]*#", line)
         if not m:
             return None
-        rest = line[m.end():]
+        rest = line[m.end():].lstrip(" \t")
         m2 = re.match(r"([A-Za-z_][A-Za-z0-9_]*)?", rest)
         word = m2.group(1) or ""
         return m.start(), word, rest[m2.end():]
@@ -199,7 +201,7 @@ class Preprocessor:
                 return os.path.abspath(candidate), quoted
         return None, quoted
 
-    def _inline_local_include(self, path: str) -> str:
+    def _inline_local_include(self, path: str) -> Preprocessed:
         if path in self.include_stack:
             self.error(f"recursive include of '{path}'", 1)
         try:
@@ -217,12 +219,17 @@ class Preprocessor:
         child.include_stack = self.include_stack
         self.include_stack.append(path)
         try:
-            return child.preprocess().source
+            return child.preprocess()
         finally:
             self.include_stack.pop()
 
     def preprocess(self) -> Preprocessed:
-        active_lines: list[str] = []
+        raw_parts: list[str] = []
+        # (start, end, macro generation, macro snapshot)
+        regions: list[tuple[int, int, int, dict[str, Macro]]] = []
+        output_tokens: list[Token] = []
+        raw_length = 0
+        macro_generation = 0
         # frame: [parent_active, this_branch_active, any_branch_taken, saw_else]
         conditions: list[list[bool]] = []
         in_comment = False
@@ -230,25 +237,97 @@ class Preprocessor:
         def is_active() -> bool:
             return all(frame[1] for frame in conditions)
 
+        def append_raw(text: str, snapshot: bool) -> None:
+            nonlocal raw_length
+            start = raw_length
+            raw_parts.append(text)
+            raw_length += len(text)
+            if snapshot:
+                regions.append((start, raw_length, macro_generation, dict(self.macros)))
+
+        def flush() -> None:
+            nonlocal raw_parts, regions, raw_length
+            if not raw_parts:
+                return
+            text = "".join(raw_parts)
+            tokens = Lexer(text, self.filename).tokenize()
+            if not regions:
+                expanded = self.expand_tokens(tokens)
+            else:
+                starts = [region[0] for region in regions]
+
+                def snapshot_for(position: int):
+                    index = bisect_right(starts, position) - 1
+                    if index < 0:
+                        return macro_generation, self.macros
+                    return regions[index][2], regions[index][3]
+
+                def function_macro_at(index: int, macros: dict[str, Macro]):
+                    if index >= len(tokens) or tokens[index].kind != "IDENT":
+                        return None
+                    macro = macros.get(tokens[index].value)
+                    if macro is not None and macro.params is not None and \
+                            index + 1 < len(tokens) and tokens[index + 1].value == "(":
+                        return macro
+                    return None
+
+                expanded = []
+                i = 0
+                while i < len(tokens):
+                    token = tokens[i]
+                    if token.kind == "EOF":
+                        expanded.append(token)
+                        break
+                    generation, macros = snapshot_for(token.pos)
+                    j = i + 1
+                    # Keep a group within one macro generation.  If a
+                    # function-like invocation crosses a source-line boundary,
+                    # include its complete argument list in the group.
+                    while j < len(tokens) and tokens[j].kind != "EOF":
+                        next_generation, _ = snapshot_for(tokens[j].pos)
+                        if next_generation != generation:
+                            break
+                        if function_macro_at(j, macros) is not None:
+                            _, next_i = self._function_arguments(tokens, j + 1)
+                            j = max(j + 1, next_i)
+                        else:
+                            j += 1
+                    current_macro = function_macro_at(i, macros)
+                    if current_macro is not None:
+                        _, next_i = self._function_arguments(tokens, i + 1)
+                        j = max(j, next_i)
+                    previous_macros = self.macros
+                    self.macros = macros
+                    try:
+                        expanded.extend(self.expand_tokens(tokens[i:j]))
+                    finally:
+                        self.macros = previous_macros
+                    i = j
+            output_tokens.extend(token for token in expanded if token.kind != "EOF")
+            raw_parts = []
+            regions = []
+            raw_length = 0
+
         for line_number, raw in self._split_logical_lines(self.source):
             at_comment = in_comment
             directive = None if at_comment else self._directive(raw)
             in_comment = self._comment_state(raw, in_comment)
             if directive is None:
-                active_lines.append(raw if is_active() else "\n" if raw.endswith("\n") else "")
+                if is_active():
+                    append_raw(raw, True)
+                else:
+                    append_raw("\n" if raw.endswith("\n") else "", False)
                 continue
 
             _, word, rest = directive
             word = word or ""
             rest = rest.strip()
-            parent_active = all(frame[1] for frame in conditions[:-1]) if word in {
-                "elif", "else", "endif"} else is_active()
 
             if word == "if":
                 parent = is_active()
                 value = self.eval_condition(rest, line_number) if parent else False
                 conditions.append([parent, parent and value, parent and value, False])
-                active_lines.append("\n" if raw.endswith("\n") else "")
+                append_raw("\n" if raw.endswith("\n") else "", False)
                 continue
             if word in {"ifdef", "ifndef"}:
                 parent = is_active()
@@ -259,7 +338,7 @@ class Preprocessor:
                 if word == "ifndef":
                     value = not value
                 conditions.append([parent, parent and value, parent and value, False])
-                active_lines.append("\n" if raw.endswith("\n") else "")
+                append_raw("\n" if raw.endswith("\n") else "", False)
                 continue
             if word == "elif":
                 if not conditions or conditions[-1][3]:
@@ -269,7 +348,7 @@ class Preprocessor:
                 value = self.eval_condition(rest, line_number) if parent and not frame[2] else False
                 frame[1] = parent and not frame[2] and value
                 frame[2] = frame[2] or frame[1]
-                active_lines.append("\n" if raw.endswith("\n") else "")
+                append_raw("\n" if raw.endswith("\n") else "", False)
                 continue
             if word == "else":
                 if not conditions or conditions[-1][3]:
@@ -278,26 +357,31 @@ class Preprocessor:
                 frame[1] = frame[0] and not frame[2]
                 frame[2] = True
                 frame[3] = True
-                active_lines.append("\n" if raw.endswith("\n") else "")
+                append_raw("\n" if raw.endswith("\n") else "", False)
                 continue
             if word == "endif":
                 if not conditions:
                     self.error("#endif without a matching #if", line_number)
                 conditions.pop()
-                active_lines.append("\n" if raw.endswith("\n") else "")
+                append_raw("\n" if raw.endswith("\n") else "", False)
                 continue
 
             if not is_active():
-                active_lines.append("\n" if raw.endswith("\n") else "")
+                append_raw("\n" if raw.endswith("\n") else "", False)
                 continue
             if word == "include":
                 path, quoted = self._resolve_include(rest, line_number)
                 if path is not None and quoted:
-                    active_lines.append(self._inline_local_include(path))
+                    flush()
+                    included = self._inline_local_include(path)
+                    output_tokens.extend(token for token in included.tokens if token.kind != "EOF")
+                    # The included file may have changed the shared macro table.
+                    macro_generation += 1
                 else:
                     self.includes.append("#include " + rest)
             elif word == "define":
                 self.define_directive(rest, line_number)
+                macro_generation += 1
                 if rest.split(None, 1)[0].split("(", 1)[0] == "NDEBUG":
                     self._set_assert_macro()
             elif word == "undef":
@@ -305,6 +389,7 @@ class Preprocessor:
                 if not name:
                     self.error("#undef expects a macro name", line_number)
                 self.macros.pop(name, None)
+                macro_generation += 1
                 if name == "NDEBUG":
                     self._set_assert_macro()
             elif word == "error":
@@ -315,22 +400,19 @@ class Preprocessor:
             elif word == "pragma":
                 self.pragmas.append("#pragma " + rest)
             elif word == "line":
-                # Line control is useful for generated code, but pycc's source
-                # locations are more useful when left untouched.
                 self.pragmas.append("#line " + rest)
             elif not word:
-                # A null directive.
                 pass
             else:
                 self.error(f"unsupported preprocessor directive '#{word}'", line_number)
-            active_lines.append("\n" if raw.endswith("\n") else "")
+            append_raw("\n" if raw.endswith("\n") else "", False)
 
         if conditions:
             self.error("unterminated conditional inclusion directive", len(self.source.splitlines()) or 1)
 
-        active_source = "".join(active_lines)
-        tokens = Lexer(active_source, self.filename).tokenize()
-        tokens = self.expand_tokens(tokens)
+        flush()
+        eof = Token("EOF", "", len(self.source.splitlines()) + 1, 1, 0, 0)
+        tokens = output_tokens + [eof]
         rendered = self.render_tokens(tokens)
         return Preprocessed(tokens, self.includes, self.pragmas, rendered, self.diagnostics)
 

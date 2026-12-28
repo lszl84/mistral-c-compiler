@@ -214,6 +214,7 @@ class FunctionContext:
         self.break_labels: list[str] = []
         self.continue_labels: list[str] = []
         self.switch_labels: list[dict[int, str]] = []
+        self.va_entry_slot: int | None = None
 
     def alloc_temp(self, count: int = 1) -> int:
         if self.temp_depth + count > 32:
@@ -253,6 +254,8 @@ class ScalarCompiler:
             "SCHAR_MAX": 127, "SCHAR_MIN": -128, "UCHAR_MAX": 255,
             "SHRT_MAX": 32767, "SHRT_MIN": -32768, "USHRT_MAX": 65535,
             "EOF": -1, "EXIT_SUCCESS": 0, "EXIT_FAILURE": 1,
+            "O_RDONLY": 0, "O_WRONLY": 1, "O_RDWR": 2,
+            "O_CREAT": 0x200, "O_TRUNC": 0x400, "O_APPEND": 0x8,
         }
         self.double_constants = {
             "DBL_MAX": float.fromhex("0x1.fffffffffffffp+1023"),
@@ -517,7 +520,11 @@ class ScalarCompiler:
             if not name:
                 continue
             if "extern" in declaration.spec.storage:
-                self.error("native backend does not yet support extern data declarations", declaration)
+                symbol = ObjectSymbol("_" + name, 0, external=True, undefined=True, data=True)
+                self.data_symbols.append(symbol)
+                self.global_symbols[name] = symbol
+                self.global_types[name] = typ
+                continue
             size = self.type_size(typ)
             offset = self.align(len(self.data), 8)
             self.data.extend(b"\0" * (offset - len(self.data)))
@@ -553,8 +560,15 @@ class ScalarCompiler:
                     continue
             self.error("native backend currently requires function definitions and prototypes only", external)
         if self.checker is not None:
+            stream_symbols = {"stdin": "__stdinp", "stdout": "__stdoutp", "stderr": "__stderrp"}
             for name, symbol in self.checker.scopes[0].items():
-                if symbol.kind == "function" and name not in self.functions:
+                if name in stream_symbols and name not in self.global_symbols:
+                    stream_symbol = ObjectSymbol("_" + stream_symbols[name], 0,
+                                                 external=True, undefined=True, data=True)
+                    self.data_symbols.append(stream_symbol)
+                    self.global_symbols[name] = stream_symbol
+                    self.global_types[name] = symbol.type
+                elif symbol.kind == "function" and name not in self.functions:
                     self.external_declarations.add(name)
         if not self.functions:
             self.error("native backend requires at least one function")
@@ -584,18 +598,28 @@ class ScalarCompiler:
 
     def emit_function(self, function: FunctionDef) -> None:
         slots, local_types, local_bytes, static_symbols = self.collect_locals(function)
+        function_type = self.resolve_type(function.declarator.resolved_type)
+        va_entry_slot = None
+        if function_type is not None and function_type.variadic:
+            va_entry_slot = self.align(local_bytes, 8)
+            local_bytes = va_entry_slot + 8
         # Locals, temporary expression storage, saved LR, and alignment.
         frame_size = self.align(local_bytes + 32 * 8 + 16, 16)
         context = FunctionContext(self, function, slots, frame_size,
                                   types=local_types, local_bytes=local_bytes,
                                   static_symbols=static_symbols)
+        context.va_entry_slot = va_entry_slot
         context.symbol_slots = self.current_symbol_slots
         context.symbol_types = self.current_symbol_types
         context.symbol_static = self.current_symbol_static
         context.reference_params = self.current_reference_params
         self.builder.label("func_" + function.name)
-        self.builder.emit(sub_imm(SP, SP, frame_size))
+        if va_entry_slot is not None:
+            self.builder.emit(mov_reg(9, SP))
+        self.emit_stack_sub(frame_size)
         self.builder.emit(str_reg(LR, SP, frame_size - 8))
+        if va_entry_slot is not None:
+            self.builder.emit(str_reg(9, SP, va_entry_slot))
         integer_argument = 0
         double_argument = 0
         for param in function.params:
@@ -622,9 +646,23 @@ class ScalarCompiler:
         self.builder.emit_many(load_immediate(0, 0))
         self.emit_epilogue(context)
 
+    def emit_stack_sub(self, size: int) -> None:
+        while size > 4095:
+            self.builder.emit(sub_imm(SP, SP, 4095))
+            size -= 4095
+        if size:
+            self.builder.emit(sub_imm(SP, SP, size))
+
+    def emit_stack_add(self, size: int) -> None:
+        while size > 4095:
+            self.builder.emit(add_imm(SP, SP, 4095))
+            size -= 4095
+        if size:
+            self.builder.emit(add_imm(SP, SP, size))
+
     def emit_epilogue(self, context: FunctionContext) -> None:
         self.builder.emit(ldr(LR, SP, context.frame_size - 8))
-        self.builder.emit(add_imm(SP, SP, context.frame_size))
+        self.emit_stack_add(context.frame_size)
         self.builder.emit(0xD65F03C0)
 
     def emit_statement(self, context: FunctionContext, statement: Stmt) -> None:
@@ -1086,7 +1124,12 @@ class ScalarCompiler:
             self.builder.address("got_load", "_" + name, rd=0, rn=0)
 
     def emit_global_address(self, name: str) -> None:
-        self.emit_symbol_address(self.global_symbols[name])
+        symbol = self.global_symbols[name]
+        if symbol.undefined:
+            self.builder.address("got_adrp", symbol.name, rd=0)
+            self.builder.address("got_load", symbol.name, rd=0, rn=0)
+        else:
+            self.emit_symbol_address(symbol)
 
     def decode_string(self, expression: Expr) -> bytes:
         text = expression.value
@@ -1252,7 +1295,14 @@ class ScalarCompiler:
             b.label(end)
             return
         if kind == "call":
-            self.emit_call(context, expression)
+            if expression.children[0].kind == "name" and expression.children[0].value in {
+                    "__builtin_va_start", "__builtin_va_end", "__builtin_va_copy"}:
+                self.emit_va_builtin(context, expression)
+            else:
+                self.emit_call(context, expression)
+            return
+        if kind == "va_arg":
+            self.emit_va_arg(context, expression)
             return
         self.error(f"native backend does not yet support expression '{kind}'", expression)
 
@@ -1278,6 +1328,14 @@ class ScalarCompiler:
             return
         self.emit_expr(context, child)
         if op == "+":
+            return
+        if op == "~":
+            b.emit_many(load_immediate(1, (1 << 64) - 1))
+            b.emit(eor_reg(0, 0, 1))
+            size = self.type_size(child.extra.get("type"))
+            if size < 8:
+                b.emit_many(load_immediate(1, (1 << (size * 8)) - 1))
+                b.emit(and_reg(0, 0, 1))
             return
         if op == "-":
             if self.is_double_type(child.extra.get("type")):
@@ -1453,6 +1511,52 @@ class ScalarCompiler:
                 b.emit(base | (1 << 5))  # variable shift x0, x1, x0
         else:
             self.error(f"native backend does not yet support binary operator '{op}'", expression)
+
+    def emit_va_builtin(self, context: FunctionContext, expression: Expr) -> None:
+        name = expression.children[0].value
+        b = self.builder
+        if name == "__builtin_va_end":
+            return
+        if name == "__builtin_va_start":
+            if context.va_entry_slot is None:
+                self.error("va_start used in a non-variadic native function", expression)
+            temporary = context.alloc_temp()
+            self.emit_lvalue_address(context, expression.children[1])
+            b.emit(str_reg(0, SP, temporary))
+            b.emit(ldr(1, SP, context.va_entry_slot))
+            b.emit(ldr(0, SP, temporary))
+            b.emit(str_reg(1, 0))
+            context.release_temp()
+            return
+        if name == "__builtin_va_copy":
+            temporary = context.alloc_temp()
+            self.emit_expr(context, expression.children[2])
+            b.emit(str_reg(0, SP, temporary))
+            self.emit_lvalue_address(context, expression.children[1])
+            b.emit(ldr(1, SP, temporary))
+            b.emit(str_reg(1, 0))
+            context.release_temp()
+            return
+        self.error(f"unsupported native vararg built-in '{name}'", expression)
+
+    def emit_va_arg(self, context: FunctionContext, expression: Expr) -> None:
+        typ = self.resolve_type(expression.extra["type_name"])
+        argument = expression.children[0]
+        b = self.builder
+        temporary = context.alloc_temp(3)
+        self.emit_expr(context, argument)
+        b.emit(str_reg(0, SP, temporary))
+        self.emit_lvalue_address(context, argument)
+        b.emit(str_reg(0, SP, temporary + 8))
+        b.emit(ldr(0, SP, temporary))
+        self.emit_load_type(typ)
+        b.emit(mov_reg(1, 0))
+        b.emit(ldr(0, SP, temporary))
+        b.emit(add_imm(0, 0, 8))
+        b.emit(ldr(2, SP, temporary + 8))
+        b.emit(str_reg(0, 2))
+        b.emit(mov_reg(0, 1))
+        context.release_temp(3)
 
     def emit_call(self, context: FunctionContext, expression: Expr) -> None:
         callee = expression.children[0]

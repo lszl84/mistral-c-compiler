@@ -39,10 +39,10 @@ class MachOObject:
         self.code = code + b"\0" * ((-len(code)) % 8)
         self.symbols = list(symbols)
         self.relocations = list(relocations)
-        self.has_data = bool(data or data_symbols or data_relocations)
-        self.data = data + b"\0" * ((-len(data)) % 8) if self.has_data else b""
         self.data_symbols = list(data_symbols)
         self.data_relocations = list(data_relocations)
+        self.has_data = bool(data or any(not symbol.undefined for symbol in self.data_symbols) or self.data_relocations)
+        self.data = data + b"\0" * ((-len(data)) % 8) if self.has_data else b""
 
     @staticmethod
     def _relocation_word(index: int, kind: str, symbol: ObjectSymbol | None = None) -> int:

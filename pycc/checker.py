@@ -104,6 +104,10 @@ class Checker:
         signatures: dict[str, tuple[Type, list[Type] | None, bool]] = {
             "printf": (int_type, [char_ptr], True), "fprintf": (int_type, [void_ptr, char_ptr], True),
             "sprintf": (int_type, [char_ptr, char_ptr], True), "snprintf": (int_type, [char_ptr, ulong_type, char_ptr], True),
+            "vsprintf": (int_type, [char_ptr, char_ptr, void_ptr], False),
+            "vsnprintf": (int_type, [char_ptr, ulong_type, char_ptr, void_ptr], False),
+            "vprintf": (int_type, [char_ptr, void_ptr], False),
+            "vfprintf": (int_type, [void_ptr, char_ptr, void_ptr], False),
             "puts": (int_type, [char_ptr], False), "putchar": (int_type, [int_type], False),
             "fputs": (int_type, [char_ptr, void_ptr], False), "fputc": (int_type, [int_type, void_ptr], False),
             "scanf": (int_type, [char_ptr], True), "fscanf": (int_type, [void_ptr, char_ptr], True),
@@ -117,6 +121,7 @@ class Checker:
             "strtoul": (ulong_type, [char_ptr, pointer_to(pointer_to(Type("char"))), int_type], False),
             "strtod": (double_type, [char_ptr, pointer_to(pointer_to(Type("char")))], False),
             "getenv": (char_ptr, [char_ptr], False), "system": (int_type, [char_ptr], False),
+            "strerror": (char_ptr, [int_type], False),
             "strlen": (ulong_type, [char_ptr], False), "strcmp": (int_type, [char_ptr, char_ptr], False),
             "strncmp": (int_type, [char_ptr, char_ptr, ulong_type], False),
             "strcpy": (char_ptr, [char_ptr, char_ptr], False), "strncpy": (char_ptr, [char_ptr, char_ptr, ulong_type], False),
@@ -124,10 +129,17 @@ class Checker:
             "strchr": (char_ptr, [char_ptr, int_type], False), "strrchr": (char_ptr, [char_ptr, int_type], False),
             "strstr": (char_ptr, [char_ptr, char_ptr], False), "strdup": (char_ptr, [char_ptr], False),
             "memcpy": (void_ptr, [void_ptr, void_ptr, ulong_type], False),
+            "memchr": (void_ptr, [void_ptr, int_type, ulong_type], False),
             "memmove": (void_ptr, [void_ptr, void_ptr, ulong_type], False),
             "memset": (void_ptr, [void_ptr, int_type, ulong_type], False),
             "memcmp": (int_type, [void_ptr, void_ptr, ulong_type], False),
             "fopen": (void_ptr, [char_ptr, char_ptr], False), "fclose": (int_type, [void_ptr], False),
+            "fileno": (int_type, [void_ptr], False), "fdopen": (void_ptr, [int_type, char_ptr], False),
+            "open": (int_type, [char_ptr, int_type], True), "close": (int_type, [int_type], False),
+            "read": (long_type, [int_type, void_ptr, ulong_type], False),
+            "write": (long_type, [int_type, void_ptr, ulong_type], False),
+            "lseek": (long_type, [int_type, long_type, int_type], False),
+            "__error": (pointer_to(int_type), [], False),
             "fread": (ulong_type, [void_ptr, ulong_type, ulong_type, void_ptr], False),
             "fwrite": (ulong_type, [void_ptr, ulong_type, ulong_type, void_ptr], False),
             "fgets": (char_ptr, [char_ptr, int_type, void_ptr], False),
@@ -373,14 +385,15 @@ class Checker:
 
     def check_declaration(self, declaration: Declaration, global_scope: bool = False) -> None:
         base = self.resolve_type(declaration.spec.base)
+        enum_definition = declaration.spec.base.kind == "enum" and declaration.spec.base.values is not None
         if not declaration.declarators:
             if base and base.kind in {"struct", "union", "enum"} and base.name:
                 self.tags[-1][base.name] = base
-            if base and base.kind == "enum" and base.values is not None:
-                self.register_enum(base, declaration)
+            if enum_definition:
+                self.register_enum(declaration.spec.base, declaration)
             return
-        if base and base.kind == "enum" and base.values is not None:
-            self.register_enum(base, declaration)
+        if enum_definition:
+            self.register_enum(declaration.spec.base, declaration)
         for declarator, initializer in zip(declaration.declarators, declaration.initializers):
             name = decl_name(declarator)
             typ = self.resolve_type(declarator.resolved_type)
@@ -412,8 +425,15 @@ class Checker:
         self.scopes.append({})
         self.typedefs.append({})
         self.tags.append({})
-        for param in function.params:
+        for param_index, param in enumerate(function.params):
             param.type = self.resolve_type(param.type)
+            if param.type.kind == "array":
+                param.type = pointer_to(param.type.element)
+                if param.declarator is not None:
+                    param.declarator.resolved_type = param.type
+                if function_type.params is not None and param_index < len(function_type.params):
+                    function_type.params[param_index] = param.type
+                function.declarator.resolved_type = function_type
             if param.name:
                 symbol = Symbol(param.name, param.type, "variable")
                 self.declare(symbol, param)
@@ -543,7 +563,7 @@ class Checker:
 
     @staticmethod
     def is_scalar(typ: Type | None) -> bool:
-        return typ is not None and (typ.kind in ARITHMETIC_KINDS or typ.kind in {"pointer", "function"})
+        return typ is not None and (typ.kind in ARITHMETIC_KINDS or typ.kind in {"pointer", "function", "array"})
 
     @staticmethod
     def is_integer(typ: Type | None) -> bool:
@@ -565,24 +585,38 @@ class Checker:
             if typ and not self.assignment_compatible(typ, value_type):
                 self.error(f"cannot initialize {typ} with {value_type}", initializer.value)
             return
-        # Brace initialization of an aggregate.  Check each supplied element;
-        # the system C backend performs the final layout and missing-initializer
-        # checks using the generated declaration.
-        element_type = None
-        if typ and typ.kind == "array":
-            element_type = typ.element
-        elif typ and typ.kind in {"struct", "union"} and typ.fields:
-            element_type = typ.fields[0].type if typ.fields else None
-        for child in initializer.children:
-            child_type = element_type
-            if typ and typ.kind in {"struct", "union"} and typ.fields and child.designators:
-                for designator, value in child.designators:
-                    if designator == "field":
-                        field = next((f for f in typ.fields if f.name == value), None)
-                        if field is None:
-                            self.error(f"no field named '{value}' in {typ}", child)
-                        child_type = field.type
-            self.check_initializer(child, child_type)
+        if typ is None:
+            for child in initializer.children:
+                self.check_initializer(child, None)
+            return
+        if typ.kind == "array":
+            for index, child in enumerate(initializer.children):
+                child_index = index
+                if child.designators and child.designators[0][0] == "index":
+                    try:
+                        child_index = self.constant_integer(child.designators[0][1])
+                    except CompileError:
+                        pass
+                # Keep checking the element type even for out-of-range
+                # designators; the backend reports the final layout error.
+                self.check_initializer(child, typ.element)
+            return
+        if typ.kind in {"struct", "union"}:
+            fields = typ.fields or []
+            for index, child in enumerate(initializer.children):
+                field = None
+                if child.designators and child.designators[0][0] == "field":
+                    name = child.designators[0][1]
+                    field = self.find_field(typ, name)
+                    if field is None:
+                        self.error(f"no field named '{name}' in {typ}", child)
+                elif fields:
+                    field = fields[0] if typ.kind == "union" else fields[index] if index < len(fields) else None
+                self.check_initializer(child, field.type if field is not None else None)
+            return
+        # Scalar brace initializer: check the first supplied value.
+        if initializer.children:
+            self.check_initializer(initializer.children[0], typ)
 
     def assignment_compatible(self, target: Type, value: Type) -> bool:
         target = self.resolve_type(target)
@@ -672,9 +706,9 @@ class Checker:
                                  expression.children[0].children[0].kind == "name" and
                                  self.lookup(expression.children[0].children[0].value) is None and
                                  self.program.includes)
-                if operand.kind != "pointer" and not external_call:
+                if operand.kind not in {"pointer", "array"} and not external_call:
                     self.error("indirection requires pointer operand", expression)
-                result = operand.element if operand.kind == "pointer" else pointer_to(Type("void"))
+                result = operand.element if operand.kind in {"pointer", "array"} else pointer_to(Type("void"))
             elif op in {"+", "-", "~"}:
                 if not self.is_scalar(operand) or op == "~" and not self.is_integer(operand):
                     self.error(f"invalid operand to unary '{op}'", expression)
@@ -706,14 +740,16 @@ class Checker:
                 if not self.is_scalar(left) or not self.is_scalar(right):
                     self.error(f"invalid operands to '{op}'", expression)
                 result = Type("int", signed=True)
-            elif op in {"+", "-"} and (left.kind == "pointer" or right.kind == "pointer"):
-                if op == "+" and left.kind == "pointer" and self.is_integer(right):
-                    result = left
-                elif op == "+" and right.kind == "pointer" and self.is_integer(left):
-                    result = right
-                elif op == "-" and left.kind == "pointer" and self.is_integer(right):
-                    result = left
-                elif op == "-" and left.kind == "pointer" and right.kind == "pointer":
+            elif op in {"+", "-"} and (left.kind in {"pointer", "array"} or right.kind in {"pointer", "array"}):
+                left_pointer = left.kind in {"pointer", "array"}
+                right_pointer = right.kind in {"pointer", "array"}
+                if op == "+" and left_pointer and self.is_integer(right):
+                    result = pointer_to(left.element) if left.kind == "array" else left
+                elif op == "+" and right_pointer and self.is_integer(left):
+                    result = pointer_to(right.element) if right.kind == "array" else right
+                elif op == "-" and left_pointer and self.is_integer(right):
+                    result = pointer_to(left.element) if left.kind == "array" else left
+                elif op == "-" and left_pointer and right_pointer:
                     result = Type("long", signed=True)
                 else:
                     self.error(f"invalid pointer arithmetic for '{op}'", expression)

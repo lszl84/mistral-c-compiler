@@ -563,11 +563,14 @@ class Parser:
             if self.is_type_start():
                 init: Any = self.parse_declaration()
             else:
-                init = None if self.accept(";") else self.parse_expression()
-                if init is not None:
+                init = None
+                if not self.accept(";"):
+                    init = self.parse_expression()
                     self.expect(";")
-            condition = None if self.accept(";") else self.parse_expression()
-            self.expect(";")
+            condition = None
+            if not self.accept(";"):
+                condition = self.parse_expression()
+                self.expect(";")
             increment = None if self.peek(")") else self.parse_expression()
             self.expect(")")
             body = self.parse_statement()
