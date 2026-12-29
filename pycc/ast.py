@@ -53,6 +53,7 @@ class Type:
     unspecified: bool = False
     typedef_name: str | None = None
     definition: bool = False
+    alignment: Any = None
 
     def copy(self) -> "Type":
         # Types are treated as immutable by the checker.  This shallow copy is
@@ -100,6 +101,7 @@ class DeclSpec:
     qualifiers: list[str] = field(default_factory=list)
     line: int = 1
     column: int = 1
+    alignment: Any = None
 
 
 @dataclass

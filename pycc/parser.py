@@ -1,6 +1,7 @@
 """Recursive-descent parser for the C declaration and expression grammar."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .ast import (DeclSpec, Declaration, Declarator, Expr, Field, FunctionDef,
@@ -151,7 +152,8 @@ class Parser:
                     if initializer is not None:
                         self.error("field cannot have an initializer", start)
                     resolved = resolve_declarator(decl, declaration.spec.base,
-                                                  declaration.spec.qualifiers)
+                                                  declaration.spec.qualifiers,
+                                                  alignment=declaration.spec.alignment)
                     decl.resolved_type = resolved
                     fields.append(Field(decl_name(decl) or ("" if decl.bitfield_width else "<anonymous>"), resolved,
                                         decl, start.line, start.column))
@@ -201,17 +203,27 @@ class Parser:
         bool_seen = False
         complex_seen = False
         imaginary_seen = False
+        alignment = None
 
         while self.peek():
             value = self.tokens[self.i].value
             if value in {"_Alignas", "alignas"}:
                 self.take()
                 self.expect("(")
-                parts: list[str] = []
+                if self.is_type_start():
+                    alignment = ("type", self.parse_type_name())
+                else:
+                    alignment = ("expr", self.parse_conditional())
+                self.expect(")")
+                continue
+            if value == "__attribute__":
+                self.take()
+                self.expect("(")
                 depth = 1
+                parts: list[str] = []
                 while depth:
                     if self.peek(kind="EOF"):
-                        self.error("unterminated alignment specifier", self.tokens[self.i - 1])
+                        self.error("unterminated attribute", self.tokens[self.i - 1])
                     token = self.take()
                     if token.value == "(":
                         depth += 1
@@ -220,7 +232,10 @@ class Parser:
                         if depth == 0:
                             break
                     parts.append(token.value)
-                storage.append(f"{value}({' '.join(parts)})")
+                match = re.search(r"aligned\s*\(\s*([0-9]+)\s*\)", " ".join(parts))
+                if match is None:
+                    self.error("unsupported GNU attribute", start)
+                alignment = ("expr", self.expr("constant", match.group(1), tok=start))
                 continue
             if value in STORAGE:
                 storage.append(self.take().value)
@@ -295,12 +310,16 @@ class Parser:
             break
 
         if not saw_base:
-            self.error("expected a type specifier", start)
+            if alignment is not None and self.peek(kind="IDENT") and not self.is_typedef_name():
+                base = Type("int", signed=True)
+                saw_base = True
+            else:
+                self.error("expected a type specifier", start)
         if base is not None:
             if any([signed is not None, long_count, short_seen, char_seen,
                     double_seen, float_seen, void_seen, bool_seen, complex_seen]):
                 self.error("invalid combination with struct/union/enum/typedef", start)
-            return DeclSpec(base, storage, qualifiers, start.line, start.column)
+            return DeclSpec(base, storage, qualifiers, start.line, start.column, alignment=alignment)
 
         if void_seen and any([signed is not None, long_count, short_seen, char_seen,
                               double_seen, float_seen, bool_seen, complex_seen]):
@@ -324,7 +343,7 @@ class Parser:
                 self.error("invalid imaginary type specifier", start)
             base_kind = "float" if float_seen else "long_double" if long_count else "double"
             kind = base_kind + ("_imaginary" if imaginary_seen else "_complex")
-            return DeclSpec(Type(kind), storage, qualifiers, start.line, start.column)
+            return DeclSpec(Type(kind), storage, qualifiers, start.line, start.column, alignment=alignment)
         if double_seen:
             if long_count > 1:
                 self.error("invalid long long double", start)
@@ -357,7 +376,7 @@ class Parser:
             kind = "int"
         if kind in {"short", "int", "long", "long_long"} and signed is None:
             signed = True
-        return DeclSpec(Type(kind, signed=signed), storage, qualifiers, start.line, start.column)
+        return DeclSpec(Type(kind, signed=signed), storage, qualifiers, start.line, start.column, alignment=alignment)
 
     def parse_declarator(self, allow_abstract: bool = False) -> Declarator:
         start = self.tokens[self.i]
@@ -423,7 +442,7 @@ class Parser:
             else:
                 spec = self.parse_decl_spec()
                 declarator = self.parse_declarator(True)
-                resolved = resolve_declarator(declarator, spec.base, spec.qualifiers)
+                resolved = resolve_declarator(declarator, spec.base, spec.qualifiers, alignment=spec.alignment)
                 declarator.resolved_type = resolved
                 name = decl_name(declarator)
                 params.append(Param(name, resolved, declarator, line=spec.line, column=spec.column))
@@ -438,7 +457,7 @@ class Parser:
     def parse_type_name(self) -> Type:
         spec = self.parse_decl_spec()
         declarator = self.parse_declarator(True)
-        return resolve_declarator(declarator, spec.base, spec.qualifiers)
+        return resolve_declarator(declarator, spec.base, spec.qualifiers, alignment=spec.alignment)
 
     def register_typedefs(self, declaration: Declaration) -> None:
         if "typedef" not in declaration.spec.storage:
@@ -496,7 +515,7 @@ class Parser:
                 declarator = Declarator(line=start.line, column=start.column)
             else:
                 declarator = self.parse_declarator(False)
-            declarator.resolved_type = resolve_declarator(declarator, spec.base, spec.qualifiers)
+            declarator.resolved_type = resolve_declarator(declarator, spec.base, spec.qualifiers, alignment=spec.alignment)
             if allow_bitfields and self.accept(":"):
                 if self.peek(";") or self.peek(","):
                     self.error("expected bit-field width", self.tokens[self.i])
@@ -681,7 +700,7 @@ class Parser:
         if tok.value in {"++", "--", "+", "-", "!", "~", "*", "&"}:
             self.take()
             return self.expr("unary", tok.value, [self.parse_unary()], tok)
-        if tok.value in {"sizeof", "_Alignof", "alignof"}:
+        if tok.value in {"sizeof", "_Alignof", "alignof", "__alignof__", "__alignof"}:
             self.take()
             if self.is_type_name_ahead():
                 self.expect("(")
@@ -793,7 +812,7 @@ class Parser:
         if self.accept(";"):
             return Declaration(spec, line=spec.line, column=spec.column)
         first = self.parse_declarator(False)
-        first.resolved_type = resolve_declarator(first, spec.base, spec.qualifiers)
+        first.resolved_type = resolve_declarator(first, spec.base, spec.qualifiers, alignment=spec.alignment)
         old_style_params = False
         if first.resolved_type.kind == "function":
             old_suffix = find_function_suffix(first.direct)
@@ -844,7 +863,7 @@ class Parser:
             initializers.append(None)
         while self.accept(","):
             declarator = self.parse_declarator(False)
-            declarator.resolved_type = resolve_declarator(declarator, spec.base, spec.qualifiers)
+            declarator.resolved_type = resolve_declarator(declarator, spec.base, spec.qualifiers, alignment=spec.alignment)
             initializer = None
             if self.accept("="):
                 initializer = self.parse_initializer()
@@ -938,7 +957,7 @@ def qualify_type(base: Type, qualifiers) -> Type:
     return result
 
 
-def resolve_declarator(declarator: Declarator | None, base: Type, qualifiers=()) -> Type:
+def resolve_declarator(declarator: Declarator | None, base: Type, qualifiers=(), alignment=None) -> Type:
     """Resolve C's tricky pointer/array/function declarator precedence.
 
     The recursive rule is: pointers wrap the base first, then suffixes wrap the
@@ -946,11 +965,16 @@ def resolve_declarator(declarator: Declarator | None, base: Type, qualifiers=())
     while (*a)[3] is a pointer to an array.
     """
     if declarator is None:
-        return qualify_type(base, qualifiers)
-    current = qualify_type(base, qualifiers)
-    for pointer_qualifiers in declarator.pointers:
-        current = Type("pointer", element=current, qualifiers=tuple(pointer_qualifiers))
-    return resolve_direct(declarator.direct, current)
+        result = qualify_type(base, qualifiers)
+    else:
+        current = qualify_type(base, qualifiers)
+        for pointer_qualifiers in declarator.pointers:
+            current = Type("pointer", element=current, qualifiers=tuple(pointer_qualifiers))
+        result = resolve_direct(declarator.direct, current)
+    if alignment is not None:
+        result = result.copy()
+        result.alignment = alignment
+    return result
 
 
 def resolve_direct(direct: Any, base: Type) -> Type:

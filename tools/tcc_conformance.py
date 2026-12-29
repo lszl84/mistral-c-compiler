@@ -18,7 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TESTS = ROOT.parent / "tinycc" / "tests" / "tests2"
-DIAGNOSTIC = re.compile(r"^.*?:\d+:\d+: (?:warning|error|note):")
+DIAGNOSTIC = re.compile(r"^.*?:\d+(?::\d+)?: (?:warning|error|note):")
 
 # Tests which need TCC-specific driver options, multiple inputs, arguments,
 # assembly, or platform-specific runtime support are kept out of the initial

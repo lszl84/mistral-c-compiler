@@ -263,6 +263,9 @@ class FunctionContext:
         self.continue_labels: list[str] = []
         self.switch_labels: list[dict[int, str]] = []
         self.va_entry_slot: int | None = None
+        self.original_sp_slot: int | None = None
+        self.lr_slot: int | None = None
+        self.dynamic_frame = False
         self.va_stack_offset = 0
         self.aggregate_return_slot: int | None = None
         self.hidden_ptr_slot: int | None = None
@@ -291,6 +294,7 @@ class ScalarCompiler:
         self.checker = getattr(program, "checker", None)
         self.translation_id = hashlib.sha1(filename.encode("utf-8")).hexdigest()[:10]
         self.data = bytearray()
+        self.data_alignment = 8
         self.data_symbols: list[ObjectSymbol] = []
         self.data_relocations: list[ObjectRelocation] = []
         self.global_symbols: dict[str, ObjectSymbol] = {}
@@ -298,6 +302,7 @@ class ScalarCompiler:
         self.string_symbols: dict[int, ObjectSymbol] = {}
         self.string_counter = 0
         self.max_aggregate_return_size = 16
+        self.max_aggregate_return_alignment = 8
         self.integer_constants = {
             "INT_MAX": (1 << 31) - 1, "INT_MIN": -(1 << 31),
             "UINT_MAX": (1 << 32) - 1, "LONG_MAX": (1 << 63) - 1,
@@ -357,6 +362,14 @@ class ScalarCompiler:
         typ = self.resolve_type(typ)
         if typ is None:
             return 1
+        if typ.alignment is not None:
+            alignment_kind, alignment_value = typ.alignment
+            if alignment_kind == "type":
+                return self.type_alignment(alignment_value)
+            alignment = self.native_integer(alignment_value)
+            if alignment is None or alignment <= 0 or alignment & (alignment - 1):
+                self.error("alignment must be a positive power of two", alignment_value)
+            return alignment
         if typ.kind == "array":
             return self.type_alignment(typ.element)
         if typ.kind in {"struct", "union"}:
@@ -500,7 +513,7 @@ class ScalarCompiler:
                 self.error("native backend currently supports scalar parameters and aggregate locals only", node)
             typ = self.resolve_type(typ)
             aggregate = typ is not None and typ.kind in {"struct", "union", "array"}
-            alignment = self.type_alignment(typ) if aggregate else 8
+            alignment = self.type_alignment(typ) if aggregate or typ.alignment is not None else 8
             offset = self.align(offset, alignment)
             symbol = getattr(node, "symbol", None)
             key = id(symbol) if symbol is not None else id(node)
@@ -523,7 +536,9 @@ class ScalarCompiler:
                 return
             typ = self.resolve_type(typ)
             size = self.type_size(typ)
-            data_offset = self.align(len(self.data), 8)
+            alignment = self.type_alignment(typ)
+            self.data_alignment = max(self.data_alignment, alignment)
+            data_offset = self.align(len(self.data), alignment)
             self.data.extend(b"\0" * (data_offset - len(self.data)))
             self.data.extend(b"\0" * size)
             self.data.extend(b"\0" * ((-size) % 8))
@@ -850,7 +865,9 @@ class ScalarCompiler:
                 self.global_types[name] = typ
                 continue
             size = self.type_size(typ)
-            offset = self.align(len(self.data), 8)
+            alignment = self.type_alignment(typ)
+            self.data_alignment = max(self.data_alignment, alignment)
+            offset = self.align(len(self.data), alignment)
             self.data.extend(b"\0" * (offset - len(self.data)))
             self.data.extend(b"\0" * size)
             self.data.extend(b"\0" * ((-size) % 8))
@@ -920,6 +937,8 @@ class ScalarCompiler:
                 if resolved is not None and resolved.kind in {"struct", "union"}:
                     self.max_aggregate_return_size = max(self.max_aggregate_return_size,
                                                          self.type_size(resolved))
+                    self.max_aggregate_return_alignment = max(self.max_aggregate_return_alignment,
+                                                              self.type_alignment(resolved))
             except CompileError:
                 pass
 
@@ -936,7 +955,8 @@ class ScalarCompiler:
             ))
         return MachOObject(code, symbols, self.builder.relocations,
                            data=bytes(self.data), data_symbols=self.data_symbols,
-                           data_relocations=self.data_relocations).write()
+                           data_relocations=self.data_relocations,
+                           data_alignment=self.data_alignment).write()
 
     def parameter_stack_bytes(self, function: FunctionDef) -> int:
         integer_argument = 0
@@ -978,35 +998,71 @@ class ScalarCompiler:
             # Save the incoming SP for stack parameters and for va_start.
             va_entry_slot = self.align(local_bytes, 8)
             local_bytes = va_entry_slot + 8
+        stack_alignment = 16
+        for typ in list(local_types.values()) + [function_return_type]:
+            if typ is not None:
+                stack_alignment = max(stack_alignment, self.type_alignment(typ))
+        stack_alignment = max(stack_alignment, self.max_aggregate_return_alignment)
+        dynamic_frame = stack_alignment > 16
+        original_sp_slot = None
+        if dynamic_frame:
+            if va_entry_slot is not None:
+                original_sp_slot = va_entry_slot
+            else:
+                original_sp_slot = self.align(local_bytes, 8)
+                local_bytes = original_sp_slot + 8
         # Small aggregate returns use a stable per-function memory slot so an
         # address remains valid while the caller copies the returned value.
-        aggregate_return_slot = self.align(local_bytes, 8)
+        aggregate_return_slot = self.align(local_bytes, max(8, self.max_aggregate_return_alignment))
         local_bytes = aggregate_return_slot + self.max_aggregate_return_size
         hidden_ptr_slot = None
         if large_return:
             hidden_ptr_slot = self.align(local_bytes, 8)
             local_bytes = hidden_ptr_slot + 8
         # Locals, temporary expression storage, saved LR, and alignment.
-        frame_size = self.align(local_bytes + 32 * 8 + 16, 16)
+        if dynamic_frame:
+            lr_slot = self.align(local_bytes + 32 * 8, 8)
+            required = lr_slot + 16
+            frame_size = self.align(required, stack_alignment) + stack_alignment
+        else:
+            lr_slot = None
+            frame_size = self.align(local_bytes + 32 * 8 + 16, 16)
+            lr_slot = frame_size - 8
         context = FunctionContext(self, function, slots, frame_size,
                                   types=local_types, local_bytes=local_bytes,
                                   static_symbols=static_symbols)
         context.va_entry_slot = va_entry_slot
         context.aggregate_return_slot = aggregate_return_slot
         context.hidden_ptr_slot = hidden_ptr_slot
+        context.original_sp_slot = original_sp_slot
+        context.lr_slot = lr_slot
+        context.dynamic_frame = dynamic_frame
         context.symbol_slots = self.current_symbol_slots
         context.symbol_types = self.current_symbol_types
         context.symbol_static = self.current_symbol_static
         context.reference_params = self.current_reference_params
         self.builder.label("func_" + function.name)
-        if va_entry_slot is not None:
-            # MOV cannot encode SP as its source register; use ADD for the
-            # entry-stack pointer saved for stack parameters and va_start.
+        if dynamic_frame:
+            # Preserve the incoming SP, allocate the frame, then round SP down
+            # to the required alignment.  x10 retains the original value while
+            # x9/x11 are used for the alignment operation.
+            self.builder.emit(add_imm(10, SP, 0))
+            self.emit_stack_sub(frame_size)
+            self.builder.emit_many(load_immediate(11, ~(stack_alignment - 1)))
             self.builder.emit(add_imm(9, SP, 0))
-        self.emit_stack_sub(frame_size)
-        self.builder.emit(str_reg(LR, SP, frame_size - 8))
-        if va_entry_slot is not None:
-            self.builder.emit(str_reg(9, SP, va_entry_slot))
+            self.builder.emit(and_reg(9, 9, 11))
+            self.builder.emit(add_imm(SP, 9, 0))
+            self.builder.emit(str_reg(10, SP, original_sp_slot))
+            self.builder.emit(str_reg(LR, SP, lr_slot))
+        else:
+            if va_entry_slot is not None:
+                # MOV cannot encode SP as its source register; use ADD for the
+                # entry-stack pointer saved for stack parameters and va_start.
+                self.builder.emit(add_imm(9, SP, 0))
+            self.emit_stack_sub(frame_size)
+            self.builder.emit(str_reg(LR, SP, frame_size - 8))
+            if va_entry_slot is not None:
+                self.builder.emit(str_reg(9, SP, va_entry_slot))
         if hidden_ptr_slot is not None:
             self.builder.emit(str_reg(8, SP, hidden_ptr_slot))
         integer_argument = 0
@@ -1098,8 +1154,13 @@ class ScalarCompiler:
             self.builder.emit(add_imm(SP, SP, size))
 
     def emit_epilogue(self, context: FunctionContext) -> None:
-        self.builder.emit(ldr(LR, SP, context.frame_size - 8))
-        self.emit_stack_add(context.frame_size)
+        if context.dynamic_frame:
+            self.builder.emit(ldr(LR, SP, context.lr_slot))
+            self.builder.emit(ldr(9, SP, context.original_sp_slot))
+            self.builder.emit(add_imm(SP, 9, 0))
+        else:
+            self.builder.emit(ldr(LR, SP, context.frame_size - 8))
+            self.emit_stack_add(context.frame_size)
         self.builder.emit(0xD65F03C0)
 
     def emit_statement(self, context: FunctionContext, statement: Stmt) -> None:
@@ -2216,6 +2277,10 @@ class ScalarCompiler:
         if kind == "offsetof":
             offset, _ = self.field_info(expression.extra["type_name"], expression.extra["member"])
             b.emit_many(load_immediate(0, offset))
+            return
+        if kind in {"alignof", "alignof_type"}:
+            typ = expression.value if kind == "alignof_type" else expression.children[0].extra.get("type")
+            b.emit_many(load_immediate(0, self.type_alignment(typ)))
             return
         if kind == "sizeof":
             if expression.children[0].kind == "string":

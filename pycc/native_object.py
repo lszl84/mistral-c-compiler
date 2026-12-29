@@ -35,14 +35,18 @@ class MachOObject:
     def __init__(self, code: bytes, symbols: Iterable[ObjectSymbol],
                  relocations: Iterable[ObjectRelocation] = (), *,
                  data: bytes = b"", data_symbols: Iterable[ObjectSymbol] = (),
-                 data_relocations: Iterable[ObjectRelocation] = ()):
+                 data_relocations: Iterable[ObjectRelocation] = (),
+                 data_alignment: int = 8):
+        if data_alignment <= 0 or data_alignment & (data_alignment - 1):
+            raise ValueError("data alignment must be a positive power of two")
+        self.data_alignment = data_alignment
         self.code = code + b"\0" * ((-len(code)) % 8)
         self.symbols = list(symbols)
         self.relocations = list(relocations)
         self.data_symbols = list(data_symbols)
         self.data_relocations = list(data_relocations)
         self.has_data = bool(data or any(not symbol.undefined for symbol in self.data_symbols) or self.data_relocations)
-        self.data = data + b"\0" * ((-len(data)) % 8) if self.has_data else b""
+        self.data = data + b"\0" * ((-len(data)) % self.data_alignment) if self.has_data else b""
 
     @staticmethod
     def _relocation_word(index: int, kind: str, symbol: ObjectSymbol | None = None) -> int:
@@ -82,7 +86,8 @@ class MachOObject:
             # One segment contains both sections with continuous addresses,
             # matching normal Mach-O object layout and avoiding overlap.
             code_offset = 312
-            data_offset = code_offset + len(self.code)
+            data_offset = code_offset + _align(len(self.code), self.data_alignment)
+            data_padding = data_offset - (code_offset + len(self.code))
             cursor = data_offset + len(self.data)
             reloff = cursor if text_relocations else 0
             cursor += 8 * len(text_relocations)
@@ -132,12 +137,12 @@ class MachOObject:
         build_version = struct.pack("<IIIIII", 0x32, 24, 1, 0x000B0000, 0x000B0000, 0)
         if self.has_data:
             combined_segment = struct.pack(
-                "<II16sQQQQIIII", 0x19, 232, b"", 0, len(self.code) + len(self.data),
-                code_offset, len(self.code) + len(self.data), 7, 7, 2, 0,
+                "<II16sQQQQIIII", 0x19, 232, b"", 0, data_offset - code_offset + len(self.data),
+                code_offset, data_offset - code_offset + len(self.data), 7, 7, 2, 0,
             )
             data_section = struct.pack(
-                "<16s16sQQIIIIIIII", b"__data", b"__DATA", len(self.code), len(self.data),
-                data_offset, 3, data_reloff, len(data_relocations),
+                "<16s16sQQIIIIIIII", b"__data", b"__DATA", data_offset - code_offset, len(self.data),
+                data_offset, self.data_alignment.bit_length() - 1, data_reloff, len(data_relocations),
                 0x200 if data_relocations else 0, 0, 0, 0,
             )
             header = struct.pack(
@@ -145,7 +150,7 @@ class MachOObject:
             )
             prefix = header + combined_segment + text_section + data_section + build_version
             symtab = struct.pack("<IIIIII", 0x2, 24, symoff, len(all_symbols), stroff, len(string_bytes))
-            body = self.code + self.data + text_reloc_bytes + data_reloc_bytes
+            body = self.code + b"\0" * data_padding + self.data + text_reloc_bytes + data_reloc_bytes
         else:
             header = struct.pack(
                 "<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 1, 3, 200, 0, 0,
@@ -161,7 +166,7 @@ class MachOObject:
             else:
                 symbol_type = 0x0F if symbol.external else 0x0E
                 section_number = 2 if symbol.data else 1
-                value = symbol.offset + (len(self.code) if symbol.data and self.has_data else 0)
+                value = symbol.offset + (data_offset - code_offset if symbol.data and self.has_data else 0)
             entries.append(struct.pack(
                 "<IBBHQ", string_offsets[symbol.name], symbol_type, section_number, 0, value,
             ))
