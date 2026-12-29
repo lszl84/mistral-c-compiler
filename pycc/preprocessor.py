@@ -53,6 +53,7 @@ class Preprocessor:
         self.diagnostics: list[Diagnostic] = []
         self.include_stack: list[str] = []
         self.once_files: set[str] = set()
+        self.macro_stack: dict[str, list[Macro | None]] = {}
         if not filename.startswith("<"):
             self.include_stack.append(os.path.abspath(filename))
         self._install_builtins()
@@ -372,6 +373,7 @@ class Preprocessor:
         # shared across the include boundary.
         child.macros = self.macros
         child.once_files = self.once_files
+        child.macro_stack = self.macro_stack
         child.includes = self.includes
         child.pragmas = self.pragmas
         child.diagnostics = self.diagnostics
@@ -558,7 +560,24 @@ class Preprocessor:
                 self.diagnostics.append(Diagnostic(rest or "#warning",
                                                    SourceLocation(self.filename, line_number), "warning"))
             elif word == "pragma":
-                self.pragmas.append("#pragma " + rest)
+                push = re.fullmatch(r'push_macro\s*\(\s*"([^"]+)"\s*\)\s*', rest)
+                pop = re.fullmatch(r'pop_macro\s*\(\s*"([^"]+)"\s*\)\s*', rest)
+                if push:
+                    name = push.group(1)
+                    self.macro_stack.setdefault(name, []).append(self.macros.get(name))
+                elif pop:
+                    name = pop.group(1)
+                    stack = self.macro_stack.get(name, [])
+                    if not stack:
+                        self.error(f"#pragma pop_macro without a matching push_macro for '{name}'", line_number)
+                    macro = stack.pop()
+                    if macro is None:
+                        self.macros.pop(name, None)
+                    else:
+                        self.macros[name] = macro
+                    macro_generation += 1
+                else:
+                    self.pragmas.append("#pragma " + rest)
             elif word == "line":
                 self.pragmas.append("#line " + rest)
             elif not word:
@@ -711,16 +730,28 @@ class Preprocessor:
                 i += 2
                 continue
             # token paste, including a parameter on either side
-            if tok.value == "##" and result:
+            if tok.value == "##":
                 next_tok = repl[i + 1] if i + 1 < len(repl) else None
                 right_tokens = mapping.get(next_tok.value, [next_tok]) if next_tok else []
-                if right_tokens:
+                if result:
                     left = result.pop()
-                    pasted = self._paste(left, right_tokens[0])
-                    result.extend(pasted)
-                    result.extend(right_tokens[1:])
+                    if right_tokens:
+                        pasted = self._paste(left, right_tokens[0])
+                        result.extend(pasted)
+                        result.extend(right_tokens[1:])
+                    else:
+                        # An empty argument removes the paste operator; it
+                        # must not paste the left token with the following
+                        # replacement token.
+                        result.append(left)
                     i += 2
                     continue
+                if right_tokens:
+                    result.extend(right_tokens)
+                    i += 2
+                    continue
+                i += 2
+                continue
             if tok.value in mapping:
                 values = mapping[tok.value]
                 # If adjacent to ##, leave the parameter for the paste logic.
@@ -763,7 +794,7 @@ class Preprocessor:
                     and tail_name not in disabled and tail_name != name):
                 _, after = self._function_arguments(tokens, next_i)
                 combined = expanded + tokens[next_i:after]
-                return self.expand_tokens(combined, disabled | {name}), after
+                return self.expand_tokens(combined, disabled), after
         return expanded, next_i
 
     def expand_tokens(self, tokens: list[Token], disabled: frozenset[str] = frozenset()) -> list[Token]:

@@ -21,12 +21,16 @@ The backend supports the constructs needed by cJSON, including:
 - branches, loops, `switch`, `goto`, and function-scoped labels;
 - direct, indirect, and external calls, function pointers, GOT addresses, and
   Darwin arm64 variadic stack arguments;
-- Mach-O symbols and text/data relocations.
+- chained aggregate designators, wide string literals, `_Alignas`, type queries,
+  qualified parameters, and single-threaded atomic builtins;
+- Mach-O symbols and text/data relocations, including over-aligned data and
+  dynamically aligned stack frames.
 
 Unsupported constructs produce explicit diagnostics rather than being delegated
-to another compiler. Complete system-header parsing, all floating-point types,
-all aggregate ABI cases, calls with more than eight total arguments, and the
-full C/C23 grammar remain future work.
+to another compiler.  The backend remains bounded: variable-length arrays,
+pthread-based atomic tests, GNU assembly and most GNU extensions, complete
+system-header parsing, every floating-point type, and every aggregate ABI case
+remain outside the claimed scope.
 
 ## Verified native programs
 
@@ -56,10 +60,18 @@ targets/build_cjson.sh
 build/cjson/cjson_test
 ```
 
-The complete test suite passes with 46 tests, including automated cJSON and
+The complete test suite passes with 47 tests, including automated cJSON and
 native semantics compile/link/run regression tests.  `tools/tcc_conformance.py`
 additionally runs the portable TinyCC execution corpus with per-test timeouts
-and expected-output comparisons.
+and expected-output comparisons.  The latest snapshot has 89 `RUN`, 20
+`COMPILE_ERROR`, and 3 `OUTPUT_MISMATCH` results.  The mismatches are the
+bounds-checker instrumentation test, an out-of-range floating-to-integer
+conversion (undefined or implementation-defined by ISO C), and TCC's
+non-ISO signed promotion of wide unsigned bit-fields.  The positive
+`125_atomic_misc` variants also pass individually; its default invocation has
+no selected `main` and is not a runtime test.  Remaining compile errors are
+principally VLAs, pthread-dependent atomics, GNU assembly/driver-specific
+tests, and diagnostic-variant tests.
 
 ## zlib — built and tested successfully
 

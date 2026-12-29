@@ -105,6 +105,9 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_atomic_builtins(self):
         self.compile_and_run("native_atomic.c", 0)
 
+    def test_macro_expansion_and_stack(self):
+        self.compile_and_run("native_macros.c", 0)
+
     def test_extern_array_redeclaration(self):
         self.compile_and_run("native_extern_array.c", 0)
 
