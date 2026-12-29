@@ -137,8 +137,8 @@ targets/build_curl.sh
 
 Set `CURL_DIR`, `CURL_BUILD_DIR`, or `CURL_CONFIG` to override the source,
 output, or configuration locations.  This verifies reduced libcurl and CLI
-builds; it does not claim TLS, IPv6, threaded-resolver, or HTTP transfer
-support.
+builds plus a loopback HTTP round trip; it does not claim TLS, IPv6, or
+threaded-resolver support.
 
 ## TCC conformance corpus
 
@@ -178,5 +178,6 @@ Native tests compile and run programs using only pycc and the standard linker.
 ## Project porting status
 
 `targets/PORTING.md` records the successful native cJSON, zlib, and libpng build
-and test runs, plus reduced libcurl and full-CLI build/version checks.  TLS,
-IPv6, threaded-resolver, and HTTP transfer support are not claimed.
+and test runs, plus reduced libcurl and full-CLI build/version checks and a
+loopback HTTP round trip.  TLS, IPv6, and threaded-resolver support are not
+claimed.

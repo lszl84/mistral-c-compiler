@@ -62,4 +62,28 @@ ld -arch arm64 -platform_version macos 11.0 11.0 \
 
 "$BUILD/curl" --version >/dev/null
 "$BUILD/curl_smoke"
+
+WEB_DIR=$(mktemp -d)
+SERVER_PID=
+cleanup() {
+    if [ -n "${SERVER_PID:-}" ]; then
+        kill "$SERVER_PID" 2>/dev/null || true
+    fi
+    rm -rf "$WEB_DIR"
+}
+trap cleanup EXIT
+printf 'pycc curl works\n' >"$WEB_DIR/test.txt"
+PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$WEB_DIR" >"$WEB_DIR/server.log" 2>&1 &
+SERVER_PID=$!
+sleep 1
+response=$("$BUILD/curl" --silent --show-error "http://127.0.0.1:$PORT/test.txt")
+if [ "$response" != "pycc curl works" ]; then
+    echo "curl HTTP round trip failed: $response" >&2
+    exit 1
+fi
+kill "$SERVER_PID" 2>/dev/null || true
+wait "$SERVER_PID" 2>/dev/null || true
+SERVER_PID=
+printf 'curl HTTP round trip passed\n'
 printf 'Built and tested %s and %s\n' "$BUILD/curl" "$BUILD/curl_smoke"

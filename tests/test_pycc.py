@@ -90,6 +90,9 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_float_arithmetic(self):
         self.compile_and_run("native_float_basic.c", 0)
 
+    def test_bool_conversion(self):
+        self.compile_and_run("native_bool.c", 0)
+
     def test_data_only_object(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "data.c"

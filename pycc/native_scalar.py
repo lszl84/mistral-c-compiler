@@ -1794,10 +1794,10 @@ class ScalarCompiler:
             zero = b.new_label("bool_zero")
             end = b.new_label("bool_end")
             b.branch("cbz", zero, register=0)
-            b.emit_many(load_immediate(0, 0))
+            b.emit_many(load_immediate(0, 1))
             b.branch("b", end)
             b.label(zero)
-            b.emit_many(load_immediate(0, 1))
+            b.emit_many(load_immediate(0, 0))
             b.label(end)
             return
         size = self.type_size(typ)

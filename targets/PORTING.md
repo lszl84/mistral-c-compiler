@@ -56,7 +56,7 @@ targets/build_cjson.sh
 build/cjson/cjson_test
 ```
 
-The complete test suite passes with 38 tests, including automated cJSON and
+The complete test suite passes with 39 tests, including automated cJSON and
 native semantics compile/link/run regression tests.  `tools/tcc_conformance.py`
 additionally runs the portable TinyCC execution corpus with per-test timeouts
 and expected-output comparisons.
@@ -83,6 +83,6 @@ Source: external `../curl` checkout, downloaded separately and not tracked by
 this repository.  `targets/build_curl.sh` installs the tracked reduced
 arm64-macOS configuration, compiles all 194 C sources under `lib` and all CLI
 sources under `src` with pycc, and links the full CLI plus `targets/curl_smoke.c`.
-It verifies `curl --version` and a libcurl initialize/easy-handle/version smoke
-run with status 0.  TLS, IPv6, threaded-resolver, and HTTP transfer support are
-not claimed.
+It verifies `curl --version`, a libcurl initialize/easy-handle/version smoke
+run, and a loopback HTTP round trip with status 0.  TLS, IPv6, and
+threaded-resolver support are not claimed.
