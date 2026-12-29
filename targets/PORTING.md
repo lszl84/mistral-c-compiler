@@ -56,8 +56,10 @@ targets/build_cjson.sh
 build/cjson/cjson_test
 ```
 
-The complete test suite passes with 34 tests, including automated cJSON and
-native semantics compile/link/run regression tests.
+The complete test suite passes with 38 tests, including automated cJSON and
+native semantics compile/link/run regression tests.  `tools/tcc_conformance.py`
+additionally runs the portable TinyCC execution corpus with per-test timeouts
+and expected-output comparisons.
 
 ## zlib — built and tested successfully
 

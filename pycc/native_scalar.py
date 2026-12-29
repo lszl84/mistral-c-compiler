@@ -95,6 +95,30 @@ def fmov_x_from_d(rd: int, rn: int) -> int:
     return 0x9E660000 | (rn << 5) | rd
 
 
+def fmov_s_from_w(rd: int, rm: int) -> int:
+    return 0x1E270000 | (rm << 5) | rd
+
+
+def fmov_w_from_s(rd: int, rn: int) -> int:
+    return 0x1E260000 | (rn << 5) | rd
+
+
+def fcvt_d_from_s(rd: int, rn: int) -> int:
+    return 0x1E22C000 | (rn << 5) | rd
+
+
+def fcvt_s_from_d(rd: int, rn: int) -> int:
+    return 0x1E624000 | (rn << 5) | rd
+
+
+def scvtf_s_from_w(rd: int, rn: int) -> int:
+    return 0x1E220000 | (rn << 5) | rd
+
+
+def fcvtzs_w_from_s(rd: int, rn: int) -> int:
+    return 0x1E380000 | (rn << 5) | rd
+
+
 def scvtf_d_from_x(rd: int, rn: int) -> int:
     return 0x9E620000 | (rn << 5) | rd
 
@@ -117,10 +141,22 @@ def ldr(rt: int, rn: int, offset: int = 0) -> int:
     return 0xF9400000 | ((offset // 8) << 10) | (rn << 5) | rt
 
 
+def load_w(rt: int, rn: int, offset: int = 0) -> int:
+    if offset % 4:
+        raise ValueError("32-bit load offset must be aligned")
+    return 0xB9400000 | ((offset // 4) << 10) | (rn << 5) | rt
+
+
 def str_reg(rt: int, rn: int, offset: int = 0) -> int:
     if offset % 8:
         raise ValueError("64-bit store offset must be aligned")
     return 0xF9000000 | ((offset // 8) << 10) | (rn << 5) | rt
+
+
+def store_w(rt: int, rn: int, offset: int = 0) -> int:
+    if offset % 4:
+        raise ValueError("32-bit store offset must be aligned")
+    return 0xB9000000 | ((offset // 4) << 10) | (rn << 5) | rt
 
 
 @dataclass
@@ -524,11 +560,15 @@ class ScalarCompiler:
         def walk_declaration(declaration: Declaration) -> None:
             if "typedef" in declaration.spec.storage:
                 return
-            if "extern" in declaration.spec.storage:
+            if "extern" in declaration.spec.storage and any(
+                    declarator.resolved_type is None or declarator.resolved_type.kind != "function"
+                    for declarator in declaration.declarators):
                 self.error("native backend currently supports automatic and static locals only", declaration)
             for declarator, initializer in zip(declaration.declarators, declaration.initializers):
                 from .parser import decl_name
                 name = decl_name(declarator)
+                if declarator.resolved_type is not None and declarator.resolved_type.kind == "function":
+                    continue
                 declarator.resolved_type = self.infer_array_size(declarator.resolved_type, initializer)
                 if "static" in declaration.spec.storage:
                     add_static(name, declarator.resolved_type, declaration, initializer, declarator)
@@ -541,7 +581,9 @@ class ScalarCompiler:
     def write_data_scalar(self, offset: int, typ: Type, value) -> None:
         typ = self.resolve_type(typ)
         size = self.type_size(typ)
-        if self.is_double_type(typ):
+        if self.is_float_type(typ):
+            data = struct.pack("<f", float(value))
+        elif self.is_double_type(typ):
             if not isinstance(value, float):
                 value = float(value)
             data = struct.pack("<d", value)
@@ -551,7 +593,7 @@ class ScalarCompiler:
                 data = number.to_bytes(size, "little", signed=True)
             else:
                 data = (number & ((1 << (size * 8)) - 1)).to_bytes(size, "little", signed=False)
-            self.data[offset:offset + size] = data
+        self.data[offset:offset + size] = data
 
     def initialize_data_child(self, typ: Type, child, base: int) -> None:
         typ = self.resolve_type(typ)
@@ -600,15 +642,16 @@ class ScalarCompiler:
             self.data_relocations.append(ObjectRelocation(base, string_symbol.name,
                                                           "unsigned", "data"))
             return
-        if self.is_double_type(typ):
-            text = re.sub(r"[fFlL]+$", "", value.value)
-            try:
-                number = float.fromhex(text) if text.lower().startswith("0x") else float(text)
+        if self.is_floating_type(typ):
+            number = self.native_float(value)
+            if number is not None:
                 self.write_data_scalar(base, typ, number)
                 return
-            except (ValueError, OverflowError, AttributeError):
-                pass
         number = self.native_integer(value)
+        if number is None and self.is_integer_type(typ):
+            floating = self.native_float(value)
+            if floating is not None:
+                number = int(floating)
         if number is not None:
             self.write_data_scalar(base, typ, number)
 
@@ -621,6 +664,32 @@ class ScalarCompiler:
         unit = (unit & (unit_mask & ~field_mask)) | ((value & value_mask) << bit_offset)
         self.data[offset:offset + unit_size] = unit.to_bytes(unit_size, "little")
 
+    def initialize_data_designated(self, typ: Type, designators, child, base: int) -> None:
+        if not designators:
+            self.initialize_data_child(typ, child, base)
+            return
+        typ = self.resolve_type(typ)
+        kind, value = designators[0]
+        if kind == "index":
+            if typ is None or typ.kind != "array":
+                self.error("array designator requires an array type", child)
+            index = self.native_integer(value)
+            if index is None:
+                self.error("native array designator must be constant", child)
+            self.initialize_data_designated(typ.element, designators[1:], child,
+                                            base + index * self.type_size(typ.element))
+            return
+        if kind == "field":
+            if typ is None or typ.kind not in {"struct", "union"}:
+                self.error("field designator requires a struct or union", child)
+            field = next((item for item in typ.fields or [] if item.name == value), None)
+            if field is None:
+                self.error(f"unknown initializer field '{value}'", child)
+            offset, _ = self.field_info(typ, field.name)
+            self.initialize_data_designated(field.type, designators[1:], child, base + offset)
+            return
+        self.error("unsupported initializer designator", child)
+
     def initialize_data_aggregate(self, typ: Type, init, base: int) -> None:
         typ = self.resolve_type(typ)
         if typ.kind == "array":
@@ -631,11 +700,17 @@ class ScalarCompiler:
                 self.initialize_data_child(typ, init.children[0], base)
                 return
             for index, child in enumerate(init.children):
-                self.initialize_data_child(element, child, base + index * self.type_size(element))
+                if child.designators:
+                    self.initialize_data_designated(typ, child.designators, child, base)
+                else:
+                    self.initialize_data_child(element, child, base + index * self.type_size(element))
             return
         if typ.kind in {"struct", "union"}:
             fields = typ.fields or []
             for index, child in enumerate(init.children):
+                if child.designators:
+                    self.initialize_data_designated(typ, child.designators, child, base)
+                    continue
                 field = fields[index] if index < len(fields) else None
                 if child.designators:
                     designator, name = child.designators[0]
@@ -702,9 +777,11 @@ class ScalarCompiler:
             if not name:
                 continue
             if "extern" in declaration.spec.storage:
-                symbol = ObjectSymbol("_" + name, 0, external=True, undefined=True, data=True)
-                self.data_symbols.append(symbol)
-                self.global_symbols[name] = symbol
+                existing = self.global_symbols.get(name)
+                if existing is None:
+                    symbol = ObjectSymbol("_" + name, 0, external=True, undefined=True, data=True)
+                    self.data_symbols.append(symbol)
+                    self.global_symbols[name] = symbol
                 self.global_types[name] = typ
                 continue
             size = self.type_size(typ)
@@ -713,9 +790,16 @@ class ScalarCompiler:
             self.data.extend(b"\0" * size)
             self.data.extend(b"\0" * ((-size) % 8))
             symbol_name = "_" + name if "static" not in declaration.spec.storage else f"_{self.translation_id}_{name}"
-            symbol = ObjectSymbol(symbol_name, offset,
-                                  external=True, data=True)
-            self.data_symbols.append(symbol)
+            existing = self.global_symbols.get(name)
+            if existing is not None and existing.undefined:
+                existing.offset = offset
+                existing.undefined = False
+                existing.external = True
+                existing.data = True
+                symbol = existing
+            else:
+                symbol = ObjectSymbol(symbol_name, offset, external=True, data=True)
+                self.data_symbols.append(symbol)
             self.global_symbols[name] = symbol
             self.global_types[name] = typ
             if initializer is not None:
@@ -791,7 +875,7 @@ class ScalarCompiler:
                 else:
                     stack_bytes += self.align(aggregate_size, 8)
                 continue
-            if self.is_double_type(param_type):
+            if self.is_floating_type(param_type):
                 if double_argument < 8:
                     double_argument += 1
                 else:
@@ -864,7 +948,19 @@ class ScalarCompiler:
                             self.builder.emit(str_reg(0, SP, param_slot + chunk * 8))
                     stack_offset += aggregate_size
                 continue
-            if self.is_double_type(param_type):
+            if self.is_float_type(param_type):
+                if double_argument < 8:
+                    if param.name:
+                        self.builder.emit(fmov_w_from_s(0, double_argument))
+                        self.builder.emit(store_w(0, SP, param_slot))
+                    double_argument += 1
+                else:
+                    if param.name:
+                        self.builder.emit(load_w(0, 9, stack_offset))
+                        self.builder.emit(store_w(0, SP, param_slot))
+                    stack_offset += 4
+                continue
+            if self.is_floating_type(param_type):
                 if double_argument < 8:
                     if param.name:
                         self.builder.emit(fmov_x_from_d(0, double_argument))
@@ -891,6 +987,8 @@ class ScalarCompiler:
         # is a deterministic backend choice for this subset.
         self.builder.emit_many(load_immediate(0, 0))
         return_type = self.resolve_type(function.return_type)
+        if self.is_float_type(return_type):
+            self.builder.emit(fmov_s_from_w(0, 0))
         if return_type is not None and return_type.kind in {"struct", "union"} and self.type_size(return_type) == 16:
             self.builder.emit_many(load_immediate(1, 0))
         self.emit_epilogue(context)
@@ -946,12 +1044,17 @@ class ScalarCompiler:
                         b.emit_many(load_immediate(1, 0))
             elif statement.children:
                 self.emit_expr(context, statement.children[0])
-                if self.is_double_type(return_type):
+                if self.is_float_type(return_type):
+                    self.emit_to_float(statement.children[0].extra.get("type"))
+                    b.emit(fmov_s_from_w(0, 0))
+                elif self.is_double_type(return_type):
                     self.emit_to_double(statement.children[0].extra.get("type"))
                     b.emit(fmov_d_from_x(0, 0))
                 else:
                     self.emit_from_double(return_type,
                                           statement.children[0].extra.get("type"))
+            if self.is_integer_type(return_type):
+                self.normalize_integer(return_type)
             self.emit_epilogue(context)
             return
         if kind == "if":
@@ -1356,7 +1459,7 @@ class ScalarCompiler:
             self.builder.emit(ldr(0, 0))
         elif size == 4:
             # ldrsw for signed int, ldr w0 for unsigned int.
-            self.builder.emit(0xB9800000 if typ and typ.signed is not False else 0xB9400000)
+            self.builder.emit(0xB9800000 if typ and typ.signed is True else 0xB9400000)
         elif size == 2:
             # Signed short/char loads must sign-extend into the 64-bit slot;
             # unsigned loads use the ordinary zero-extending forms.
@@ -1455,6 +1558,86 @@ class ScalarCompiler:
             b.emit(asrv(0, 0, 1))
         context.release_temp()
 
+    def native_float(self, expression: Expr):
+        kind = expression.kind
+        if kind == "constant":
+            text = expression.value
+            if not text or "'" in text:
+                return None
+            numeric = re.sub(r"[fFlL]+$", "", text)
+            try:
+                if re.search(r"[.eEpP]", numeric) or numeric.lower().startswith("0x"):
+                    return float.fromhex(numeric) if numeric.lower().startswith("0x") else float(numeric)
+                value = integer_value(expression)
+                return float(value) if value is not None else None
+            except (ValueError, OverflowError):
+                return None
+        if kind == "name":
+            if expression.value in self.double_constants:
+                return self.double_constants[expression.value]
+            symbol = expression.extra.get("symbol")
+            if symbol is None and self.checker is not None:
+                symbol = self.checker.lookup(expression.value)
+            if symbol is not None and symbol.value is not None:
+                return float(symbol.value)
+            return None
+        if kind == "unary":
+            value = self.native_float(expression.children[0])
+            if value is None:
+                return None
+            if expression.value == "+":
+                return value
+            if expression.value == "-":
+                return -value
+            return None
+        if kind == "binary":
+            left = self.native_float(expression.children[0])
+            right = self.native_float(expression.children[1])
+            if left is None or right is None:
+                return None
+            op = expression.value
+            try:
+                if op == "+": result = left + right
+                elif op == "-": result = left - right
+                elif op == "*": result = left * right
+                elif op == "/": result = left / right
+                elif op == "==": return int(left == right)
+                elif op == "!=": return int(left != right)
+                elif op == "<": return int(left < right)
+                elif op == "<=": return int(left <= right)
+                elif op == ">": return int(left > right)
+                elif op == ">=": return int(left >= right)
+                elif op == "&&": return int(bool(left) and bool(right))
+                elif op == "||": return int(bool(left) or bool(right))
+                else: return None
+            except (ArithmeticError, ValueError, OverflowError):
+                return None
+            if self.is_float_type(expression.extra.get("type")):
+                try:
+                    return struct.unpack("<f", struct.pack("<f", result))[0]
+                except (OverflowError, ValueError):
+                    return None
+            return result
+        if kind == "cast":
+            value = self.native_float(expression.children[0])
+            if value is None:
+                return None
+            target = self.resolve_type(expression.value)
+            if self.is_float_type(target):
+                try:
+                    return struct.unpack("<f", struct.pack("<f", value))[0]
+                except (OverflowError, ValueError):
+                    return None
+            if self.is_integer_type(target):
+                return int(value)
+            return value
+        if kind == "conditional":
+            condition = self.native_float(expression.children[0])
+            if condition is None:
+                return None
+            return self.native_float(expression.children[1] if condition else expression.children[2])
+        return None
+
     def native_integer(self, expression: Expr):
         value = integer_value(expression)
         if value is not None:
@@ -1534,15 +1717,60 @@ class ScalarCompiler:
         typ = self.resolve_type(typ)
         return typ is not None and typ.kind in {"double", "long_double"}
 
+    def is_float_type(self, typ: Type | None) -> bool:
+        typ = self.resolve_type(typ)
+        return typ is not None and typ.kind == "float"
+
+    def is_floating_type(self, typ: Type | None) -> bool:
+        return self.is_float_type(typ) or self.is_double_type(typ)
+
+    def emit_to_float(self, source_type: Type | None) -> None:
+        source_type = self.resolve_type(source_type)
+        if self.is_float_type(source_type):
+            return
+        b = self.builder
+        if self.is_double_type(source_type):
+            b.emit(fmov_d_from_x(0, 0))
+            b.emit(fcvt_s_from_d(0, 0))
+        elif self.is_integer_type(source_type):
+            if self.type_size(source_type) > 4:
+                b.emit(scvtf_d_from_x(0, 0))
+                b.emit(fcvt_s_from_d(0, 0))
+            else:
+                b.emit(scvtf_s_from_w(0, 0))
+        b.emit(fmov_w_from_s(0, 0))
+
     def emit_to_double(self, source_type: Type | None) -> None:
-        if not self.is_double_type(source_type):
-            self.builder.emit(scvtf_d_from_x(0, 0))
-            self.builder.emit(fmov_x_from_d(0, 0))
+        source_type = self.resolve_type(source_type)
+        if self.is_double_type(source_type):
+            return
+        b = self.builder
+        if self.is_float_type(source_type):
+            b.emit(fmov_s_from_w(0, 0))
+            b.emit(fcvt_d_from_s(0, 0))
+        elif self.is_integer_type(source_type):
+            b.emit(scvtf_d_from_x(0, 0))
+        b.emit(fmov_x_from_d(0, 0))
 
     def emit_from_double(self, target_type: Type | None, source_type: Type | None) -> None:
-        if self.is_double_type(source_type) and not self.is_double_type(target_type):
-            self.builder.emit(fmov_d_from_x(0, 0))
-            self.builder.emit(fcvtzs_x_from_d(0, 0))
+        target_type = self.resolve_type(target_type)
+        source_type = self.resolve_type(source_type)
+        if self.is_float_type(target_type):
+            if not self.is_float_type(source_type):
+                self.emit_to_float(source_type)
+            return
+        if self.is_double_type(target_type):
+            if not self.is_double_type(source_type):
+                self.emit_to_double(source_type)
+            return
+        if self.is_floating_type(source_type):
+            b = self.builder
+            if self.is_float_type(source_type):
+                b.emit(fmov_s_from_w(0, 0))
+                b.emit(fcvt_d_from_s(0, 0))
+            else:
+                b.emit(fmov_d_from_x(0, 0))
+            b.emit(fcvtzs_x_from_d(0, 0))
 
     def is_integer_type(self, typ: Type | None) -> bool:
         typ = self.resolve_type(typ)
@@ -1598,6 +1826,45 @@ class ScalarCompiler:
             return
         self.builder.emit_many(load_immediate(2, size))
         self.builder.emit(mul_reg(register, register, 2))
+
+    def is_float_expression(self, expression: Expr) -> bool:
+        if self.is_float_type(expression.extra.get("type")):
+            return True
+        return any(self.is_float_type(child.extra.get("type")) for child in expression.children)
+
+    def emit_float_binary(self, context: FunctionContext, expression: Expr) -> None:
+        op = expression.value
+        left, right = expression.children
+        b = self.builder
+        temporary = context.alloc_temp()
+        self.emit_expr(context, left)
+        self.emit_to_float(left.extra.get("type"))
+        b.emit(str_reg(0, SP, temporary))
+        self.emit_expr(context, right)
+        self.emit_to_float(right.extra.get("type"))
+        b.emit(ldr(1, SP, temporary))
+        context.release_temp()
+        b.emit(fmov_s_from_w(0, 0))
+        b.emit(fmov_s_from_w(1, 1))
+        if op in {"+", "-", "*", "/"}:
+            bases = {"+": 0x1E202800, "-": 0x1E203800,
+                     "*": 0x1E200800, "/": 0x1E201800}
+            b.emit(fp_register(bases[op], 0, 1, 0))
+            b.emit(fmov_w_from_s(0, 0))
+            return
+        if op in {"==", "!=", "<", "<=", ">", ">="}:
+            conditions = {"==": 0, "!=": 1, "<": 11, "<=": 13, ">": 12, ">=": 10}
+            true_label = b.new_label("float_compare_true")
+            end = b.new_label("float_compare_end")
+            b.emit(fp_register(0x1E202000, 0, 1, 0))
+            b.branch("cond", true_label, condition=conditions[op])
+            b.emit_many(load_immediate(0, 0))
+            b.branch("b", end)
+            b.label(true_label)
+            b.emit_many(load_immediate(0, 1))
+            b.label(end)
+            return
+        self.error(f"native backend does not yet support float operator '{op}'", expression)
 
     def is_double_expression(self, expression: Expr) -> bool:
         if self.is_double_type(expression.extra.get("type")):
@@ -1724,7 +1991,10 @@ class ScalarCompiler:
                 try:
                     if re.search(r"[.eEpP]", numeric) or numeric.lower().startswith("0x"):
                         floating = float.fromhex(numeric) if numeric.lower().startswith("0x") else float(numeric)
-                        bits = struct.unpack("<Q", struct.pack("<d", floating))[0]
+                        if self.is_float_type(expression.extra.get("type")):
+                            bits = struct.unpack("<I", struct.pack("<f", floating))[0]
+                        else:
+                            bits = struct.unpack("<Q", struct.pack("<d", floating))[0]
                         b.emit_many(load_immediate(0, bits))
                         return
                 except (ValueError, OverflowError):
@@ -1787,11 +2057,11 @@ class ScalarCompiler:
             source_type = self.resolve_type(expression.children[0].extra.get("type"))
             self.emit_expr(context, expression.children[0])
             if self.is_double_type(target_type) and not self.is_double_type(source_type):
-                b.emit(scvtf_d_from_x(0, 0))
-                b.emit(fmov_x_from_d(0, 0))
-            elif not self.is_double_type(target_type) and self.is_double_type(source_type):
-                b.emit(fmov_d_from_x(0, 0))
-                b.emit(fcvtzs_x_from_d(0, 0))
+                self.emit_to_double(source_type)
+            elif self.is_float_type(target_type) and not self.is_float_type(source_type):
+                self.emit_to_float(source_type)
+            elif not self.is_floating_type(target_type) and self.is_floating_type(source_type):
+                self.emit_from_double(target_type, source_type)
             if self.is_integer_type(target_type):
                 self.normalize_integer(target_type)
             return
@@ -1870,16 +2140,22 @@ class ScalarCompiler:
                 self.normalize_integer(expression.extra.get("type"))
             return
         if op == "~":
+            self.normalize_integer(expression.extra.get("type"))
             b.emit_many(load_immediate(1, (1 << 64) - 1))
             b.emit(eor_reg(0, 0, 1))
-            size = self.type_size(child.extra.get("type"))
+            size = self.type_size(expression.extra.get("type"))
             if size < 8:
                 b.emit_many(load_immediate(1, (1 << (size * 8)) - 1))
                 b.emit(and_reg(0, 0, 1))
             self.normalize_integer(expression.extra.get("type"))
             return
         if op == "-":
-            if self.is_double_type(child.extra.get("type")):
+            if self.is_float_type(child.extra.get("type")):
+                b.emit_many(load_immediate(1, 1 << 31))
+                b.emit(eor_reg(0, 0, 1))
+                b.emit_many(load_immediate(1, 0xFFFFFFFF))
+                b.emit(and_reg(0, 0, 1))
+            elif self.is_double_type(child.extra.get("type")):
                 b.emit_many(load_immediate(1, 1 << 63))
                 b.emit(eor_reg(0, 0, 1))
             else:
@@ -1977,6 +2253,7 @@ class ScalarCompiler:
         target_type = target.extra.get("type") or context.types.get(target.value) or self.global_types.get(target.value)
         self.emit_store_type(target_type)
         b.emit(mov_reg(0, 1))
+        self.normalize_integer(target_type)
         context.release_temp()
         return
 
@@ -1984,6 +2261,9 @@ class ScalarCompiler:
         op = expression.value
         left, right = expression.children
         b = self.builder
+        if self.is_float_expression(expression) and not self.is_double_expression(expression) and op not in {",", "&&", "||"}:
+            self.emit_float_binary(context, expression)
+            return
         if self.is_double_expression(expression) and op not in {",", "&&", "||"}:
             self.emit_double_binary(context, expression)
             return
@@ -2217,12 +2497,18 @@ class ScalarCompiler:
                     b.emit(ldr(2, 1, chunk * 8))
                     b.emit(str_reg(2, SP, argument_base + argument_offsets[index] + chunk * 8))
             else:
-                if self.is_double_type(expected_type) and not self.is_double_type(arg.extra.get("type")):
-                    b.emit(scvtf_d_from_x(0, 0))
-                    b.emit(fmov_x_from_d(0, 0))
-                elif not self.is_double_type(expected_type) and self.is_double_type(arg.extra.get("type")):
-                    b.emit(fmov_d_from_x(0, 0))
-                    b.emit(fcvtzs_x_from_d(0, 0))
+                optional = variadic and index >= named_count
+                arg_type = arg.extra.get("type")
+                if optional and self.is_float_type(arg_type):
+                    # C default argument promotions convert float to double.
+                    self.emit_to_double(arg_type)
+                else:
+                    if self.is_float_type(expected_type) and not self.is_float_type(arg_type):
+                        self.emit_to_float(arg_type)
+                    elif self.is_double_type(expected_type) and not self.is_double_type(arg_type):
+                        self.emit_to_double(arg_type)
+                    elif not self.is_floating_type(expected_type) and self.is_floating_type(arg_type):
+                        self.emit_from_double(expected_type, arg_type)
                 b.emit(str_reg(0, SP, argument_base + argument_offsets[index]))
         outgoing = 0
         if not direct:
@@ -2237,7 +2523,9 @@ class ScalarCompiler:
             resolved_expected = self.resolve_type(expected_type)
             aggregate = (resolved_expected is not None and resolved_expected.kind in {"struct", "union"} and
                          self.type_size(resolved_expected) in {8, 16})
-            double = self.is_double_type(expected_type) and not aggregate
+            promoted_float = optional and self.is_float_type(arg.extra.get("type"))
+            float_arg = self.is_float_type(expected_type) and not optional and not aggregate
+            double = (self.is_double_type(expected_type) or promoted_float) and not aggregate
             if aggregate:
                 registers_needed = argument_sizes[index] // 8
                 if not optional and integer_argument + registers_needed <= 8:
@@ -2247,23 +2535,35 @@ class ScalarCompiler:
                 else:
                     stack_arguments.append((index, stack_offset, argument_sizes[index]))
                     stack_offset += argument_sizes[index]
+            elif not optional and float_arg and double_argument < 8:
+                b.emit(load_w(15, SP, argument_base + argument_offsets[index]))
+                b.emit(fmov_s_from_w(double_argument, 15))
+                double_argument += 1
             elif not optional and double and double_argument < 8:
                 b.emit(ldr(15, SP, argument_base + argument_offsets[index]))
                 b.emit(fmov_d_from_x(double_argument, 15))
                 double_argument += 1
-            elif not optional and not double and integer_argument < 8:
+            elif not optional and not double and not float_arg and integer_argument < 8:
                 b.emit(ldr(integer_argument, SP, argument_base + argument_offsets[index]))
                 integer_argument += 1
             else:
-                stack_arguments.append((index, stack_offset, 8))
-                stack_offset += 8
+                size = 4 if float_arg else 8
+                stack_arguments.append((index, stack_offset, size))
+                stack_offset += size
         outgoing = self.align(stack_offset, 16)
         if outgoing:
             self.emit_stack_sub(outgoing)
             for index, offset, size in stack_arguments:
-                for chunk in range(size // 8):
-                    b.emit(ldr(15, SP, outgoing + argument_base + argument_offsets[index] + chunk * 8))
-                    b.emit(str_reg(15, SP, offset + chunk * 8))
+                for chunk_offset in range(0, size, 8):
+                    chunk_size = min(8, size - chunk_offset)
+                    source = outgoing + argument_base + argument_offsets[index] + chunk_offset
+                    destination = offset + chunk_offset
+                    if chunk_size == 8:
+                        b.emit(ldr(15, SP, source))
+                        b.emit(str_reg(15, SP, destination))
+                    elif chunk_size == 4:
+                        b.emit(load_w(15, SP, source))
+                        b.emit(store_w(15, SP, destination))
         if not direct:
             b.emit(blr(16))
         elif local_function is not None:
@@ -2281,9 +2581,13 @@ class ScalarCompiler:
             if aggregate_size == 16:
                 b.emit(str_reg(1, SP, context.aggregate_return_slot + 8))
             self.emit_address_offset(0, SP, context.aggregate_return_slot)
+        if self.is_integer_type(return_type):
+            self.normalize_integer(return_type)
         context.release_temp(temporary_count)
         if self.is_double_type(return_type):
             b.emit(fmov_x_from_d(0, 0))
+        elif self.is_float_type(return_type):
+            b.emit(fmov_w_from_s(0, 0))
 
 
 def generate_scalar_native(program: Program, filename: str, include_start: bool) -> bytes:

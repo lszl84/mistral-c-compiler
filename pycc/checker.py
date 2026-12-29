@@ -49,6 +49,7 @@ class Checker:
         self._resolved_types: dict[tuple, tuple[Type, Type | None]] = {}
         self._definition_tags: set[tuple] = set()
         self._registered_enums: set[tuple] = set()
+        self._normalized_initializers: set[int] = set()
         self.loop_depth = 0
         self.switch_depth = 0
         self._install_builtins()
@@ -231,6 +232,7 @@ class Checker:
             "vfprintf": (int_type, [void_ptr, char_ptr, void_ptr], False),
             "puts": (int_type, [char_ptr], False), "putchar": (int_type, [int_type], False),
             "fputs": (int_type, [char_ptr, void_ptr], False), "fputc": (int_type, [int_type, void_ptr], False),
+            "fgetc": (int_type, [void_ptr], False),
             "scanf": (int_type, [char_ptr], True), "fscanf": (int_type, [void_ptr, char_ptr], True),
             "sscanf": (int_type, [char_ptr, char_ptr], True), "perror": (void, [char_ptr], False),
             "malloc": (void_ptr, [ulong_type], False), "calloc": (void_ptr, [ulong_type, ulong_type], False),
@@ -279,6 +281,11 @@ class Checker:
             "sqrt": (double_type, [double_type], False), "fabs": (double_type, [double_type], False),
             "pow": (double_type, [double_type, double_type], False),
             "sin": (double_type, [double_type], False), "cos": (double_type, [double_type], False),
+            "asin": (double_type, [double_type], False),
+            "acos": (double_type, [double_type], False), "atan": (double_type, [double_type], False),
+            "sinh": (double_type, [double_type], False), "cosh": (double_type, [double_type], False),
+            "tanh": (double_type, [double_type], False), "fabs": (double_type, [double_type], False),
+            "sqrt": (double_type, [double_type], False), "round": (double_type, [double_type], False),
             "tan": (double_type, [double_type], False), "exp": (double_type, [double_type], False),
             "log": (double_type, [double_type], False), "log10": (double_type, [double_type], False),
             "floor": (double_type, [double_type], False), "ceil": (double_type, [double_type], False),
@@ -480,6 +487,16 @@ class Checker:
             )
             if not compatible_redeclaration:
                 self.error(f"redeclaration of '{symbol.name}'", node)
+            if old.kind == "variable":
+                # A previous extern declaration supplies the array bound and
+                # symbol identity for a later definition.  Do not replace that
+                # bound with the smaller initializer-list count.
+                if old.type.kind == "array" and old.type.length is not None:
+                    symbol.type = old.type
+                    if node is not None and hasattr(node, "resolved_type"):
+                        node.resolved_type = old.type
+                if "extern" in old.storage and "extern" not in symbol.storage:
+                    old.storage = symbol.storage
             return
         if symbol.kind == "function" and symbol.name in scope:
             old = scope[symbol.name]
@@ -650,7 +667,15 @@ class Checker:
             if typ is None:
                 typ = self.resolve_type(base)
             if typ.kind == "array" and typ.length is None and initializer is not None:
-                inferred_length = self.array_initializer_length(initializer)
+                if typ.element is not None and typ.element.kind in {"struct", "union", "array"} and \
+                        any(child.value is not None and not child.children for child in initializer.children):
+                    normalized = self.normalize_initializer(initializer, typ)
+                    initializer.children = normalized.children
+                    initializer.value = normalized.value
+                    self._normalized_initializers.add(id(initializer))
+                    inferred_length = len(initializer.children)
+                else:
+                    inferred_length = self.array_initializer_length(initializer)
                 if inferred_length is not None:
                     typ.length = Expr("constant", str(inferred_length))
             declarator.resolved_type = typ
@@ -684,6 +709,8 @@ class Checker:
             param.type = self.resolve_type(param.type)
             if param.type.kind == "array":
                 param.type = pointer_to(param.type.element)
+            if param.type.kind == "function":
+                param.type = pointer_to(param.type)
             if param.declarator is not None:
                 param.declarator.resolved_type = param.type
             if function_type.params is not None and param_index < len(function_type.params):
@@ -831,8 +858,136 @@ class Checker:
         return expression.kind in {"unary", "subscript", "member", "compound_literal"} and \
             (expression.kind != "unary" or expression.value == "*")
 
+    def promote_bitfield(self, field: Field) -> Type | None:
+        typ = self.resolve_type(field.type)
+        if typ is None or typ.kind not in {"bool", "int", "enum"}:
+            return typ
+        declarator = field.declarator
+        if declarator is None or declarator.bitfield_width is None:
+            return typ
+        width = self.constant_integer(declarator.bitfield_width)
+        if typ.signed is False and width < 32:
+            return Type("int", signed=True)
+        if typ.signed is not False and width <= 32:
+            return Type("int", signed=True)
+        return typ
+
+    def is_char_array_string(self, typ: Type | None, child: Init) -> bool:
+        typ = self.resolve_type(typ)
+        return bool(typ is not None and typ.kind == "array" and typ.element is not None and
+                    typ.element.kind in {"char", "bool"} and child.value is not None and
+                    child.value.kind == "string")
+
+    def normalize_initializer(self, initializer: Init, typ: Type | None) -> Init:
+        typ = self.resolve_type(typ)
+        if typ is None or not initializer.children or any(child.designators for child in initializer.children):
+            return initializer
+        if typ.kind == "array":
+            element = typ.element
+            try:
+                length = self.constant_integer(typ.length) if typ.length is not None else None
+            except CompileError:
+                length = None
+            children: list[Init] = []
+            index = 0
+            while index < len(initializer.children) and (length is None or len(children) < length):
+                child = initializer.children[index]
+                if element is not None and element.kind in {"struct", "union", "array"} and \
+                        child.value is not None and not child.children and not self.is_char_array_string(element, child):
+                    nested, index = self.consume_initializer(element, initializer.children, index)
+                    children.append(nested)
+                else:
+                    children.append(self.normalize_initializer(child, element))
+                    index += 1
+            return Init(children=children, line=initializer.line, column=initializer.column)
+        if typ.kind in {"struct", "union"}:
+            fields = typ.fields or []
+            children: list[Init] = []
+            index = 0
+            field_index = 0
+            while index < len(initializer.children) and field_index < len(fields):
+                child = initializer.children[index]
+                field = fields[field_index] if typ.kind == "struct" else fields[0]
+                if field.type is not None and field.type.kind in {"struct", "union", "array"} and \
+                        child.value is not None and not child.children and not self.is_char_array_string(field.type, child):
+                    nested, index = self.consume_initializer(field.type, initializer.children, index)
+                    children.append(nested)
+                else:
+                    children.append(self.normalize_initializer(child, field.type))
+                    index += 1
+                field_index += 1
+            return Init(children=children, line=initializer.line, column=initializer.column)
+        return initializer
+
+    def consume_initializer(self, typ: Type | None, children: list[Init], index: int):
+        typ = self.resolve_type(typ)
+        if typ is None or typ.kind not in {"struct", "union", "array"}:
+            return children[index], index + 1
+        if typ.kind == "array":
+            element = typ.element
+            try:
+                length = self.constant_integer(typ.length) if typ.length is not None else None
+            except CompileError:
+                length = None
+            result: list[Init] = []
+            while index < len(children) and (length is None or len(result) < length):
+                child = children[index]
+                if element is not None and element.kind in {"struct", "union", "array"} and \
+                        child.value is not None and not child.children and not self.is_char_array_string(element, child):
+                    nested, index = self.consume_initializer(element, children, index)
+                    result.append(nested)
+                else:
+                    result.append(self.normalize_initializer(child, element))
+                    index += 1
+            return Init(children=result), index
+        fields = typ.fields or []
+        result: list[Init] = []
+        for field in fields:
+            if index >= len(children):
+                break
+            child = children[index]
+            if field.type is not None and field.type.kind in {"struct", "union", "array"} and \
+                    child.value is not None and not child.children and not self.is_char_array_string(field.type, child):
+                nested, index = self.consume_initializer(field.type, children, index)
+                result.append(nested)
+            else:
+                result.append(self.normalize_initializer(child, field.type))
+                index += 1
+        return Init(children=result), index
+
+    def check_designated_initializer(self, typ: Type | None, designators, initializer: Init) -> None:
+        if not designators:
+            self.check_initializer(initializer, typ)
+            return
+        typ = self.resolve_type(typ)
+        kind, value = designators[0]
+        if kind == "index":
+            if typ is None or typ.kind != "array":
+                self.error("array designator requires an array type", initializer)
+            self.constant_integer(value)
+            self.check_designated_initializer(typ.element, designators[1:], initializer)
+            return
+        if kind == "field":
+            if typ is None or typ.kind not in {"struct", "union"}:
+                self.error("field designator requires a struct or union", initializer)
+            field = self.find_field(typ, value)
+            if field is None:
+                self.error(f"no field named '{value}' in {typ}", initializer)
+            self.check_designated_initializer(field.type, designators[1:], initializer)
+            return
+        self.error("unsupported initializer designator", initializer)
+
     def check_initializer(self, initializer: Init, typ: Type | None) -> None:
         typ = self.resolve_type(typ)
+        if initializer.designators and typ is not None and typ.kind in {"struct", "union", "array"}:
+            self.check_designated_initializer(typ, initializer.designators, initializer)
+            return
+        if typ is not None and typ.kind in {"struct", "union", "array"} and initializer.children and \
+                id(initializer) not in self._normalized_initializers:
+            normalized = self.normalize_initializer(initializer, typ)
+            initializer.children = normalized.children
+            initializer.value = normalized.value
+            self._normalized_initializers.add(id(initializer))
         if initializer.value is not None:
             value_type = self.check_expr(initializer.value)
             if initializer.value.kind == "string" and typ and typ.kind == "array":
@@ -852,6 +1007,9 @@ class Checker:
                 self.check_expr(initializer.children[0].value)
                 return
             for index, child in enumerate(initializer.children):
+                if child.designators:
+                    self.check_designated_initializer(typ, child.designators, child)
+                    continue
                 child_index = index
                 if child.designators and child.designators[0][0] == "index":
                     try:
@@ -865,6 +1023,9 @@ class Checker:
         if typ.kind in {"struct", "union"}:
             fields = typ.fields or []
             for index, child in enumerate(initializer.children):
+                if child.designators:
+                    self.check_designated_initializer(typ, child.designators, child)
+                    continue
                 field = None
                 if child.designators and child.designators[0][0] == "field":
                     name = child.designators[0][1]
@@ -996,7 +1157,7 @@ class Checker:
             elif op in {"+", "-", "~"}:
                 if not self.is_scalar(operand) or op == "~" and not self.is_integer(operand):
                     self.error(f"invalid operand to unary '{op}'", expression)
-                result = operand
+                result = self.integer_promote(operand) if self.is_integer(operand) else operand
             elif op == "!":
                 if not self.is_scalar(operand):
                     self.error("logical negation requires scalar operand", expression)
@@ -1042,7 +1203,10 @@ class Checker:
                     self.error(f"invalid operands to '{op}'", expression)
                 if op in {"%", "&", "|", "^", "<<", ">>"} and (not self.is_integer(left) or not self.is_integer(right)):
                     self.error(f"integer operands required for '{op}'", expression)
-                result = self.usual_arithmetic(left, right)
+                if op in {"<<", ">>"}:
+                    result = self.integer_promote(left)
+                else:
+                    result = self.usual_arithmetic(left, right)
             else:
                 if not self.is_scalar(left) or not self.is_scalar(right):
                     self.error(f"invalid operands to '{op}'", expression)
@@ -1128,7 +1292,7 @@ class Checker:
             field = self.find_field(base, expression.value)
             if field is None:
                 self.error(f"no member named '{expression.value}' in {base}", expression)
-            result = field.type
+            result = self.promote_bitfield(field) if field.declarator is not None and field.declarator.bitfield_width is not None else field.type
         elif kind == "cast":
             result = self.resolve_type(expression.value)
             self.check_expr(expression.children[0])
@@ -1165,9 +1329,46 @@ class Checker:
         expression.extra["type"] = result
         return result
 
+    def integer_promote(self, typ: Type | None) -> Type | None:
+        typ = self.resolve_type(typ)
+        if typ is None:
+            return typ
+        if typ.kind in {"bool", "char", "short", "enum"}:
+            return Type("int", signed=True)
+        return typ
+
     def usual_arithmetic(self, left: Type, right: Type) -> Type:
+        left = self.resolve_type(left)
+        right = self.resolve_type(right)
+        if left is None or right is None:
+            return left or right
         if left.kind == "pointer" or right.kind == "pointer":
             return left if left.kind == "pointer" else right
+        if self.is_integer(left):
+            left = self.integer_promote(left)
+        if self.is_integer(right):
+            right = self.integer_promote(right)
+        float_rank = {"float": 1, "double": 2, "long_double": 3}
+        left_float = left.kind in float_rank
+        right_float = right.kind in float_rank
+        if left_float or right_float:
+            if left_float and right_float:
+                return left if float_rank[left.kind] >= float_rank[right.kind] else right
+            return left if left_float else right
+        if self.is_integer(left) and self.is_integer(right):
+            rank = {"int": 3, "long": 4, "long_long": 5}
+            bits = {"int": 32, "long": 64, "long_long": 64}
+            left_rank = rank.get(left.kind, 3)
+            right_rank = rank.get(right.kind, 3)
+            if left_rank == right_rank:
+                signed = left.signed is not False and right.signed is not False
+                return Type(left.kind, signed=signed)
+            high, low = (left, right) if left_rank > right_rank else (right, left)
+            if high.signed is not False and low.signed is False and bits.get(high.kind, 32) > bits.get(low.kind, 32):
+                return high
+            if high.signed is False or low.signed is False:
+                return Type(high.kind, signed=False)
+            return high
         rank = {"bool": 0, "char": 1, "short": 2, "int": 3, "long": 4,
                 "long_long": 5, "enum": 3, "float": 3, "double": 4, "long_double": 5,
                 "float_complex": 3, "double_complex": 4, "long_double_complex": 5,

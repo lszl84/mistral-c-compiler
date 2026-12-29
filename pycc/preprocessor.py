@@ -47,10 +47,12 @@ class Preprocessor:
         self.filename = filename
         self.include_dirs = list(include_dirs)
         self.macros: dict[str, Macro] = {}
+        self.counter = [0]
         self.includes: list[str] = []
         self.pragmas: list[str] = []
         self.diagnostics: list[Diagnostic] = []
         self.include_stack: list[str] = []
+        self.once_files: set[str] = set()
         if not filename.startswith("<"):
             self.include_stack.append(os.path.abspath(filename))
         self._install_builtins()
@@ -71,6 +73,8 @@ class Preprocessor:
         self.macros["__STDC__"] = self._object_macro("__STDC__", "1")
         self.macros["__STDC_HOSTED__"] = self._object_macro("__STDC_HOSTED__", "1")
         for name in ("__APPLE__", "__arm64__", "__aarch64__", "__LP64__"):
+            self.macros[name] = self._object_macro(name, "1")
+        for name in ("__has_include", "__has_include_next"):
             self.macros[name] = self._object_macro(name, "1")
         self.macros["__STDC_VERSION__"] = self._object_macro("__STDC_VERSION__", "202311L")
         # __cplusplus is intentionally not defined in a C translation unit.
@@ -101,6 +105,7 @@ class Preprocessor:
             "SIZEOF_VOID_P": "8", "SIZEOF_SIZE_T": "8", "SIZEOF_OFF_T": "8",
             "SIZEOF_TIME_T": "8", "SIZEOF_CURL_OFF_T": "8", "SIZEOF_FLOAT": "4",
             "SIZEOF_DOUBLE": "8", "SIZEOF_LONG_DOUBLE": "16",
+            "__WCHAR_TYPE__": "int", "__WCHAR_MAX__": "2147483647", "__WCHAR_MIN__": "(-2147483647-1)",
         }.items():
             self.macros[name] = self._object_macro(name, text)
         for name, text in {
@@ -295,7 +300,16 @@ class Preprocessor:
                 return os.path.abspath(candidate), quoted
         return None, quoted
 
+    def _resolve_include_next(self, name: str) -> str | None:
+        for directory in self.include_dirs:
+            candidate = os.path.join(directory, name)
+            if os.path.isfile(candidate):
+                return os.path.abspath(candidate)
+        return None
+
     def _inline_local_include(self, path: str) -> Preprocessed:
+        if path in self.once_files:
+            return Preprocessed([], [], [], "", [])
         if path in self.include_stack:
             try:
                 with open(path, encoding="utf-8") as handle:
@@ -315,14 +329,18 @@ class Preprocessor:
                 source = handle.read()
         except OSError as error:
             self.error(str(error), 1)
+        if re.search(r'#\s*pragma\s+once', source[:4000]):
+            self.once_files.add(path)
         child = Preprocessor(source, path, self.include_dirs)
         # Macros, include guards, diagnostics, and collected system headers are
         # shared across the include boundary.
         child.macros = self.macros
+        child.once_files = self.once_files
         child.includes = self.includes
         child.pragmas = self.pragmas
         child.diagnostics = self.diagnostics
         child.include_stack = self.include_stack
+        child.counter = self.counter
         self.include_stack.append(path)
         try:
             return child.preprocess()
@@ -575,7 +593,21 @@ class Preprocessor:
         return Token(tok.kind, tok.value, line or tok.line, tok.column, tok.pos, tok.end)
 
     def _stringify(self, tokens: Iterable[Token]) -> str:
-        text = " ".join(t.value for t in tokens)
+        word_kinds = {"IDENT", "NUMBER", "STRING", "CHAR"}
+        pieces: list[str] = []
+        previous: Token | None = None
+        for tok in tokens:
+            if previous is not None:
+                separated = False
+                if previous.end and tok.pos and previous.end <= tok.pos:
+                    separated = previous.end < tok.pos
+                else:
+                    separated = previous.kind in word_kinds and tok.kind in word_kinds
+                if separated:
+                    pieces.append(" ")
+            pieces.append(tok.value)
+            previous = tok
+        text = "".join(pieces)
         return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
     def _paste(self, left: Token, right: Token) -> list[Token]:
@@ -685,6 +717,19 @@ class Preprocessor:
             result = cleaned
         return result
 
+    def _expand_replacement_with_lookahead(self, replacement: list[Token], tokens: list[Token],
+                                           next_i: int, disabled: frozenset[str], name: str):
+        expanded = self.expand_tokens(replacement, disabled | {name})
+        if expanded and next_i < len(tokens) and tokens[next_i].value == "(" and expanded[-1].kind == "IDENT":
+            tail_name = expanded[-1].value
+            tail_macro = self.macros.get(tail_name)
+            if (tail_macro is not None and tail_macro.params is not None
+                    and tail_name not in disabled and tail_name != name):
+                _, after = self._function_arguments(tokens, next_i)
+                combined = expanded + tokens[next_i:after]
+                return self.expand_tokens(combined, disabled | {name}), after
+        return expanded, next_i
+
     def expand_tokens(self, tokens: list[Token], disabled: frozenset[str] = frozenset()) -> list[Token]:
         result: list[Token] = []
         i = 0
@@ -711,28 +756,20 @@ class Preprocessor:
                     result.append(Token("STRING", f'"{value}"', tok.line, tok.column, tok.pos, tok.end))
                     i += 1
                     continue
+                if name == "__COUNTER__":
+                    value = self.counter[0]
+                    self.counter[0] += 1
+                    result.append(Token("NUMBER", str(value), tok.line, tok.column, tok.pos, tok.end))
+                    i += 1
+                    continue
                 macro = self.macros.get(name)
                 if macro is not None and name not in disabled:
                     if macro.params is None:
                         replacement = [self._clone_token(t, tok.line) for t in macro.replacement]
-                        # An object-like alias can end in a function-like macro
-                        # name.  The invocation's '(' belongs to the original
-                        # input, so rescan the alias together with that argument
-                        # list instead of expanding the alias in isolation.
-                        if (replacement and i + 1 < len(tokens)
-                                and tokens[i + 1].value == "("
-                                and replacement[-1].kind == "IDENT"):
-                            tail_name = replacement[-1].value
-                            tail_macro = self.macros.get(tail_name)
-                            if (tail_macro is not None and tail_macro.params is not None
-                                    and tail_name not in disabled):
-                                _, next_i = self._function_arguments(tokens, i + 1)
-                                replacement.extend(tokens[i + 1:next_i])
-                                result.extend(self.expand_tokens(replacement, disabled | {name}))
-                                i = next_i
-                                continue
-                        result.extend(self.expand_tokens(replacement, disabled | {name}))
-                        i += 1
+                        expanded, next_i = self._expand_replacement_with_lookahead(
+                            replacement, tokens, i + 1, disabled, name)
+                        result.extend(expanded)
+                        i = next_i
                         continue
                     if i + 1 < len(tokens) and tokens[i + 1].value == "(":
                         args, next_i = self._function_arguments(tokens, i + 1)
@@ -744,7 +781,9 @@ class Preprocessor:
                         if macro.variadic and len(args) < expected:
                             self.error(f"macro '{name}' expects at least {expected} argument(s)", tok.line, tok.column)
                         replacement = self._substitute(macro, args, tok.line, disabled)
-                        result.extend(self.expand_tokens(replacement, disabled | {name}))
+                        expanded, next_i = self._expand_replacement_with_lookahead(
+                            replacement, tokens, next_i, disabled, name)
+                        result.extend(expanded)
                         i = next_i
                         continue
             result.append(tok)
@@ -768,6 +807,43 @@ class Preprocessor:
         return "".join(out) + "\n"
 
     # ---- Conditional expression evaluator -------------------------------
+    def _eval_include_builtin(self, toks: list[Token], index: int, line: int):
+        name = toks[index].value
+        index += 1
+        if index >= len(toks) or toks[index].value != "(":
+            self.error(f"{name} expects a parenthesized filename", line)
+        index += 1
+        arguments: list[Token] = []
+        depth = 0
+        while index < len(toks):
+            tok = toks[index]
+            if tok.value == "(":
+                depth += 1
+            elif tok.value == ")":
+                if depth == 0:
+                    index += 1
+                    break
+                depth -= 1
+            arguments.append(tok)
+            index += 1
+        expanded = self.expand_tokens(arguments)
+        if len(expanded) != 1 or expanded[0].kind != "STRING":
+            self.error(f"{name} expects a string literal or macro expanding to one", line)
+        import ast
+        text = expanded[0].value
+        quote = text.find('"')
+        if quote >= 0:
+            text = text[quote:]
+        try:
+            filename = ast.literal_eval(text)
+        except (ValueError, SyntaxError):
+            self.error(f"invalid filename in {name}", line)
+        if name == "__has_include":
+            path = self._resolve_include('"' + filename + '"', line)[0]
+        else:
+            path = self._resolve_include_next(filename)
+        return int(path is not None), index
+
     def eval_condition(self, text: str, line: int):
         toks = Lexer(text, self.filename).tokenize()[:-1]
         # Protect defined operands before macro expansion, then perform the
@@ -775,6 +851,12 @@ class Preprocessor:
         protected: list[Token] = []
         i = 0
         while i < len(toks):
+            if toks[i].value in {"__has_include", "__has_include_next"} and \
+                    i + 1 < len(toks) and toks[i + 1].value == "(":
+                value, i = self._eval_include_builtin(toks, i, line)
+                protected.append(Token("NUMBER", str(value), toks[i - 1].line,
+                                       toks[i - 1].column, toks[i - 1].pos, toks[i - 1].end))
+                continue
             if toks[i].value == "defined":
                 i += 1
                 parenthesized = i < len(toks) and toks[i].value == "("

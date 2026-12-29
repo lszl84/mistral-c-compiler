@@ -140,6 +140,20 @@ output, or configuration locations.  This verifies reduced libcurl and CLI
 builds; it does not claim TLS, IPv6, threaded-resolver, or HTTP transfer
 support.
 
+## TCC conformance corpus
+
+TinyCC's test sources are used as external test data, not as a compiler
+dependency.  After cloning TinyCC beside this repository, run:
+
+```sh
+python3 tools/tcc_conformance.py --jobs 4 --timeout 3
+```
+
+The runner invokes only pycc and the standard linker, applies execution
+timeouts, and compares program output with TCC's checked-in `.expect` files.
+GNU-specific, assembly, and platform-specific tests are excluded from the
+initial portable corpus; failures are recorded separately rather than hidden.
+
 ## Reference drafts
 
 Freely available WG14 drafts are in `reference/`:

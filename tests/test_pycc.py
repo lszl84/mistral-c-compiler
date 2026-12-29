@@ -78,6 +78,18 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_small_aggregate_abi(self):
         self.compile_and_run("native_aggregate_abi.c", 0)
 
+    def test_integer_promotions(self):
+        self.compile_and_run("native_promotions.c", 0)
+
+    def test_brace_elision(self):
+        self.compile_and_run("native_brace_elision.c", 0)
+
+    def test_extern_array_redeclaration(self):
+        self.compile_and_run("native_extern_array.c", 0)
+
+    def test_float_arithmetic(self):
+        self.compile_and_run("native_float_basic.c", 0)
+
     def test_data_only_object(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "data.c"
