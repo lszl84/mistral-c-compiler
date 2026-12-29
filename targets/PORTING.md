@@ -56,7 +56,7 @@ targets/build_cjson.sh
 build/cjson/cjson_test
 ```
 
-The complete test suite passes with 44 tests, including automated cJSON and
+The complete test suite passes with 45 tests, including automated cJSON and
 native semantics compile/link/run regression tests.  `tools/tcc_conformance.py`
 additionally runs the portable TinyCC execution corpus with per-test timeouts
 and expected-output comparisons.

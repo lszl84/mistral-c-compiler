@@ -428,6 +428,14 @@ class Checker:
     def _resolve_type_uncached(self, typ: Type | None) -> Type | None:
         if typ is None:
             return None
+        if typ.kind == "typeof":
+            if typ.element is not None:
+                result = self.resolve_type(typ.element)
+            else:
+                result = self.check_expr(typ.expression)
+            if typ.typeof_unqual:
+                result = self.unqualify_type(result)
+            return result
         if typ.kind == "typedef":
             name = typ.typedef_name or typ.name or ""
             resolved = self.lookup_typedef(name)
@@ -514,6 +522,70 @@ class Checker:
         self.typedefs[-1][name] = typ
         self._resolved_types.clear()
 
+    def unqualify_type(self, typ: Type | None) -> Type | None:
+        typ = self.resolve_type(typ)
+        if typ is None:
+            return None
+        result = typ.copy()
+        result.qualifiers = tuple(q for q in typ.qualifiers if q not in {"const", "volatile", "restrict", "_Atomic"})
+        if result.kind == "array":
+            result.element = self.unqualify_array_element(result.element)
+        return result
+
+    def unqualify_array_element(self, typ: Type | None) -> Type | None:
+        typ = self.resolve_type(typ)
+        if typ is None:
+            return None
+        result = typ.copy()
+        result.qualifiers = tuple(q for q in typ.qualifiers if q not in {"const", "volatile", "restrict", "_Atomic"})
+        if result.kind == "array":
+            result.element = self.unqualify_array_element(result.element)
+        return result
+
+    def same_type(self, left: Type | None, right: Type | None, seen=None) -> bool:
+        left = self.resolve_type(left)
+        right = self.resolve_type(right)
+        if left is None or right is None:
+            return left is right
+        if seen is None:
+            seen = set()
+        pair = (id(left), id(right))
+        if pair in seen:
+            return True
+        seen.add(pair)
+        if left.kind != right.kind or set(left.qualifiers) != set(right.qualifiers):
+            return False
+        if left.kind in ARITHMETIC_KINDS:
+            if left.kind in {"float", "double", "long_double"}:
+                return True
+            return left.signed == right.signed
+        if left.kind == "pointer":
+            return self.same_type(left.element, right.element, seen)
+        if left.kind == "array":
+            # Array bounds do not affect compatibility for this builtin; in
+            # particular, a VLA bound and a fixed bound can be compatible.
+            return self.same_type(left.element, right.element, seen)
+        if left.kind == "function":
+            if left.variadic != right.variadic or left.unspecified != right.unspecified:
+                return False
+            if not self.same_type(left.return_type, right.return_type, seen):
+                return False
+            left_params = left.params or []
+            right_params = right.params or []
+            return len(left_params) == len(right_params) and all(
+                self.same_type(a, b, seen) for a, b in zip(left_params, right_params))
+        if left.kind in {"struct", "union"}:
+            if left.name or right.name:
+                return left.name == right.name
+            left_fields = left.fields or []
+            right_fields = right.fields or []
+            return len(left_fields) == len(right_fields) and all(
+                a.name == b.name and self.same_type(a.type, b.type, seen)
+                for a, b in zip(left_fields, right_fields))
+        if left.kind == "enum":
+            return left.name == right.name
+        return True
+
     def compatible(self, left: Type | None, right: Type | None) -> bool:
         left = self.resolve_type(left)
         right = self.resolve_type(right)
@@ -562,6 +634,13 @@ class Checker:
     def constant_integer(self, expression: Expr) -> int:
         from .optimizer import number_value
         kind = expression.kind
+        if kind == "types_compatible":
+            if "constant" in expression.extra:
+                return expression.extra["constant"]
+            left, right = expression.extra["types"]
+            return int(self.same_type(left, right))
+        if kind == "generic" and expression.extra.get("selected") is not None:
+            return self.constant_integer(expression.extra["selected"])
         if kind == "constant":
             value = number_value(expression.value)
             if isinstance(value, int):
@@ -604,6 +683,15 @@ class Checker:
         elif kind == "conditional":
             condition = self.constant_integer(expression.children[0])
             return self.constant_integer(expression.children[1] if condition else expression.children[2])
+        try:
+            from .native_scalar import ScalarCompiler
+            compiler = ScalarCompiler(self.program, self.filename)
+            compiler.checker = self
+            value = compiler.native_integer(expression)
+            if value is not None:
+                return value
+        except (CompileError, ImportError):
+            pass
         self.error("expression is not an integer constant", expression)
         raise AssertionError
 
@@ -726,7 +814,7 @@ class Checker:
         for param_index, param in enumerate(function.params):
             param.type = self.resolve_type(param.type)
             if param.type.kind == "array":
-                param.type = pointer_to(param.type.element)
+                param.type = pointer_to(param.type.element, param.type.qualifiers)
             if param.type.kind == "function":
                 param.type = pointer_to(param.type)
             if param.declarator is not None:
@@ -839,6 +927,12 @@ class Checker:
             value = self.check_expr(statement.children[0])
             if not value:
                 self.error("invalid static assertion", statement)
+            try:
+                constant = self.constant_integer(statement.children[0])
+            except CompileError:
+                self.error("static assertion is not an integer constant expression", statement.children[0])
+            if not constant:
+                self.error("static assertion failed", statement)
             return
         self.error(f"unsupported statement '{kind}'", statement)
 
@@ -1345,7 +1439,11 @@ class Checker:
             self.check_scalar(expression.children[0], "conditional expression")
             yes = self.check_expr(expression.children[1])
             no = self.check_expr(expression.children[2])
-            result = self.usual_arithmetic(yes, no) if self.is_scalar(yes) and self.is_scalar(no) else yes
+            if self.is_scalar(yes) and self.is_scalar(no) and \
+                    (yes.kind in {"pointer", "array", "function"} or no.kind in {"pointer", "array", "function"}):
+                result = self.merge_conditional_types(yes, no)
+            else:
+                result = self.usual_arithmetic(yes, no) if self.is_scalar(yes) and self.is_scalar(no) else yes
         elif kind == "call":
             callee_node = expression.children[0]
             external_callee = (
@@ -1370,7 +1468,7 @@ class Checker:
                 self.error("called object is not a function", expression)
                 result = Type("int", signed=True)
             else:
-                result = function.return_type
+                result = self.unqualify_type(function.return_type)
                 params = function.params
                 if params is not None and not function.unspecified and not function.variadic and len(args) != len(params):
                     self.error(f"function expects {len(params)} argument(s), got {len(args)}", expression)
@@ -1433,17 +1531,30 @@ class Checker:
         elif kind == "va_arg":
             self.check_expr(expression.children[0])
             result = self.resolve_type(expression.extra["type_name"])
+        elif kind == "types_compatible":
+            left, right = expression.extra["types"]
+            result = Type("int", signed=True)
+            expression.extra["constant"] = int(self.same_type(left, right))
         elif kind == "generic":
             controlling = self.check_expr(expression.children[0])
+            if controlling.kind == "array":
+                controlling = pointer_to(controlling.element, controlling.qualifiers)
+            elif controlling.kind == "function":
+                controlling = pointer_to(controlling)
             associations = expression.extra.get("associations", [])
             selected = None
+            default = None
             for index, (assoc_type, value_expr) in enumerate(associations):
                 value_type = self.check_expr(expression.children[index + 1])
                 if assoc_type is None:
+                    default = (value_type, value_expr)
+                elif self.same_type(self.resolve_type(assoc_type), controlling):
                     selected = (value_type, value_expr)
-                elif self.compatible(self.resolve_type(assoc_type), controlling):
-                    selected = (value_type, value_expr)
+            if selected is None:
+                selected = default
             result = selected[0] if selected else controlling
+            if selected is not None:
+                expression.extra["selected"] = selected[1]
         else:
             self.error(f"unsupported expression '{kind}'", expression)
         expression.extra["type"] = result
@@ -1456,6 +1567,76 @@ class Checker:
         if typ.kind in {"bool", "char", "short", "enum"}:
             return Type("int", signed=True)
         return typ
+
+    def merge_conditional_types(self, left: Type, right: Type) -> Type | None:
+        left = self.resolve_type(left)
+        right = self.resolve_type(right)
+        if left is None:
+            return right
+        if right is None:
+            return left
+        if left.kind == "array":
+            left = pointer_to(left.element, left.qualifiers)
+        if right.kind == "array":
+            right = pointer_to(right.element, right.qualifiers)
+        if left.kind == "function":
+            left = pointer_to(left)
+        if right.kind == "function":
+            right = pointer_to(right)
+        return self.merge_conditional_type(left, right)
+
+    def merge_conditional_type(self, left: Type, right: Type) -> Type | None:
+        left = self.resolve_type(left)
+        right = self.resolve_type(right)
+        if left is None:
+            return right
+        if right is None:
+            return left
+        if left.kind in ARITHMETIC_KINDS and right.kind in ARITHMETIC_KINDS:
+            result = self.usual_arithmetic(left, right)
+            if result is not None:
+                result = result.copy()
+                result.qualifiers = tuple(dict.fromkeys(left.qualifiers + right.qualifiers))
+            return result
+        if left.kind != right.kind:
+            if left.kind == "pointer" and right.kind == "pointer" and \
+                    (left.element is None or left.element.kind == "void"):
+                return right
+            if right.kind == "pointer" and left.kind == "pointer" and \
+                    (right.element is None or right.element.kind == "void"):
+                return left
+            return left
+        result = left.copy()
+        result.qualifiers = tuple(dict.fromkeys(left.qualifiers + right.qualifiers))
+        if left.kind == "pointer":
+            result.element = self.merge_conditional_type(left.element, right.element)
+        elif left.kind == "array":
+            left_length = None
+            right_length = None
+            try:
+                if left.length is not None:
+                    left_length = self.constant_integer(left.length)
+            except CompileError:
+                pass
+            try:
+                if right.length is not None:
+                    right_length = self.constant_integer(right.length)
+            except CompileError:
+                pass
+            if left_length is not None:
+                result.length = left.length
+            elif right_length is not None:
+                result.length = right.length
+            elif left.length is not None:
+                result.length = left.length
+            elif right.length is not None:
+                result.length = right.length
+            else:
+                result.length = None
+            result.element = self.merge_conditional_type(left.element, right.element)
+        elif left.kind == "function":
+            result.return_type = self.merge_conditional_type(left.return_type, right.return_type)
+        return result
 
     def usual_arithmetic(self, left: Type, right: Type) -> Type:
         left = self.resolve_type(left)

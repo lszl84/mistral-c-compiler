@@ -894,6 +894,8 @@ class ScalarCompiler:
             # environment; the native backend emits references to their symbols.
             pass
         for external in self.program.externals:
+            if isinstance(external, Stmt) and external.kind == "static_assert":
+                continue
             if isinstance(external, FunctionDef):
                 self.functions[external.name] = external
                 continue
@@ -1166,7 +1168,7 @@ class ScalarCompiler:
     def emit_statement(self, context: FunctionContext, statement: Stmt) -> None:
         kind = statement.kind
         b = self.builder
-        if kind == "empty":
+        if kind in {"empty", "static_assert"}:
             return
         if kind == "expr":
             self.emit_expr(context, statement.children[0])
@@ -2277,6 +2279,15 @@ class ScalarCompiler:
         if kind == "offsetof":
             offset, _ = self.field_info(expression.extra["type_name"], expression.extra["member"])
             b.emit_many(load_immediate(0, offset))
+            return
+        if kind == "types_compatible":
+            b.emit_many(load_immediate(0, expression.extra.get("constant", 0)))
+            return
+        if kind == "generic":
+            selected = expression.extra.get("selected")
+            if selected is None:
+                self.error("generic selection has no matching association", expression)
+            self.emit_expr(context, selected)
             return
         if kind in {"alignof", "alignof_type"}:
             typ = expression.value if kind == "alignof_type" else expression.children[0].extra.get("type")

@@ -54,6 +54,8 @@ class Type:
     typedef_name: str | None = None
     definition: bool = False
     alignment: Any = None
+    expression: Any = None
+    typeof_unqual: bool = False
 
     def copy(self) -> "Type":
         # Types are treated as immutable by the checker.  This shallow copy is

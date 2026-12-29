@@ -21,6 +21,8 @@ BASE_WORDS = {
     "unsigned", "float", "double", "_Complex", "_Imaginary", "__int128",
 }
 
+TYPEOF_WORDS = {"typeof", "__typeof__", "typeof_unqual", "__typeof_unqual__"}
+
 # These names are supplied by commonly included system headers.  Their headers
 # remain in the generated translation unit, so the parser must recognize the
 # typedef names even though it does not parse the header itself.
@@ -108,6 +110,9 @@ class Parser:
         if offset >= len(self.tokens) - self.i:
             return False
         tok = self.tokens[self.i + offset]
+        if tok.value in TYPEOF_WORDS and self.i + offset + 1 < len(self.tokens) and \
+                self.tokens[self.i + offset + 1].value == "(":
+            return True
         if tok.value in STORAGE or tok.value in QUALIFIERS or tok.value in BASE_WORDS:
             return True
         if tok.value in {"struct", "union", "enum"}:
@@ -207,6 +212,19 @@ class Parser:
 
         while self.peek():
             value = self.tokens[self.i].value
+            if value in TYPEOF_WORDS and self.peek("(", offset=1):
+                self.take()
+                self.expect("(")
+                unqual = value in {"typeof_unqual", "__typeof_unqual__"}
+                if self.is_type_start():
+                    type_value = self.parse_type_name()
+                    base = Type("typeof", element=type_value, typeof_unqual=unqual)
+                else:
+                    expression = self.parse_conditional()
+                    base = Type("typeof", expression=expression, typeof_unqual=unqual)
+                self.expect(")")
+                saw_base = True
+                continue
             if value in {"_Alignas", "alignas"}:
                 self.take()
                 self.expect("(")
@@ -404,13 +422,19 @@ class Parser:
         while True:
             if self.accept("["):
                 length = None
+                array_qualifiers: list[str] = []
                 if not self.peek("]"):
+                    while self.peek() and self.tokens[self.i].value in QUALIFIERS:
+                        array_qualifiers.extend(self.parse_qualifiers())
+                    if self.accept("static"):
+                        while self.peek() and self.tokens[self.i].value in QUALIFIERS:
+                            array_qualifiers.extend(self.parse_qualifiers())
                     if self.accept("*"):
                         length = self.expr("vla_star", tok=start)
                     else:
                         length = self.parse_conditional()
                 self.expect("]")
-                direct = ("suffix", direct, "array", length)
+                direct = ("suffix", direct, "array", length, array_qualifiers)
                 continue
             if self.accept("("):
                 params, variadic, unspecified = self.parse_parameter_list()
@@ -763,6 +787,13 @@ class Parser:
                 parts.append(self.take().value)
             return self.expr("string", " ".join(parts), tok=tok)
         if tok.kind == "IDENT":
+            if tok.value == "__builtin_types_compatible_p" and self.peek("("):
+                self.expect("(")
+                left = self.parse_type_name()
+                self.expect(",")
+                right = self.parse_type_name()
+                self.expect(")")
+                return self.expr("types_compatible", tok=tok, types=(left, right))
             if tok.value == "_Generic":
                 return self.parse_generic(tok)
             if tok.value == "__builtin_va_arg" and self.peek("("):
@@ -988,7 +1019,9 @@ def resolve_direct(direct: Any, base: Type) -> Type:
     if direct[0] == "suffix":
         inner, suffix_kind = direct[1], direct[2]
         if suffix_kind == "array":
-            wrapped = Type("array", element=base, length=direct[3])
+            array_qualifiers = direct[4] if len(direct) > 4 else ()
+            wrapped = Type("array", element=base, length=direct[3],
+                           qualifiers=tuple(array_qualifiers))
         else:
             params = direct[3]
             wrapped = Type("function", return_type=base,
