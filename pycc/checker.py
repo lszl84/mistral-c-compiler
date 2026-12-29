@@ -934,11 +934,30 @@ class Checker:
                 result = Type("float" if re.search(r"[fF]$", text) else
                               "long_double" if re.search(r"[lL]$", text) else "double")
             else:
+                from .optimizer import number_value
+                numeric_value = number_value(text)
                 unsigned = bool(re.search(r"[uU]", text))
                 long_long = bool(re.search(r"[lL]{2}", text, re.I))
                 is_long = bool(re.search(r"[lL]", text, re.I))
-                result = Type("long_long" if long_long else "long" if is_long else "int",
-                              signed=not unsigned)
+                if isinstance(numeric_value, int):
+                    value = numeric_value
+                    if long_long:
+                        result = Type("long_long", signed=not unsigned and value <= 0x7fffffffffffffff)
+                    elif is_long:
+                        result = Type("long", signed=not unsigned and value <= 0x7fffffffffffffff)
+                    elif unsigned:
+                        result = Type("int" if value <= 0xffffffff else "long", signed=False)
+                    elif is_hex and 0x7fffffff < value <= 0xffffffff:
+                        result = Type("int", signed=False)
+                    elif value <= 0x7fffffff:
+                        result = Type("int", signed=True)
+                    elif value <= 0x7fffffffffffffff:
+                        result = Type("long", signed=True)
+                    else:
+                        result = Type("long", signed=False)
+                else:
+                    result = Type("long_long" if long_long else "long" if is_long else "int",
+                                  signed=not unsigned)
         elif kind == "string":
             result = pointer_to(Type("char"))
         elif kind == "name":

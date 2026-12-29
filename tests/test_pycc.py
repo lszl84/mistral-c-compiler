@@ -69,6 +69,9 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_integer_to_double_conversion(self):
         self.compile_and_run("native_double_convert.c", 0)
 
+    def test_int64_literal_and_division(self):
+        self.compile_and_run("native_int64.c", 0)
+
     def test_sizeof_array_layout(self):
         self.compile_and_run("native_sizeof.c", 0)
 

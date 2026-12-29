@@ -56,7 +56,7 @@ targets/build_cjson.sh
 build/cjson/cjson_test
 ```
 
-The complete test suite passes with 33 tests, including automated cJSON and
+The complete test suite passes with 34 tests, including automated cJSON and
 native semantics compile/link/run regression tests.
 
 ## zlib — built and tested successfully
