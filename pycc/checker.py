@@ -45,6 +45,7 @@ class Checker:
         self.typedefs: list[dict[str, Type]] = [{}]
         self.tags: list[dict[str, Type]] = [{}]
         self.function_stack: list[Type] = []
+        self._resolving_types: set = set()
         self.loop_depth = 0
         self.switch_depth = 0
         self._install_builtins()
@@ -68,6 +69,7 @@ class Checker:
             integer_types[f"uint{bits}_t"] = Type(kind, signed=False)
         for name, typ in integer_types.items():
             self.typedefs[0][name] = typ
+        self.typedefs[0]["bool"] = Type("bool")
         for name in ("wchar_t", "wint_t", "sigset_t"):
             self.typedefs[0][name] = Type("int", signed=True)
         for name in ("mbstate_t", "fpos_t", "div_t", "ldiv_t", "lldiv_t", "siginfo_t",
@@ -77,8 +79,21 @@ class Checker:
             self.typedefs[0][name] = Type("struct", name=name)
         for name in ("FILE", "tm"):
             self.typedefs[0][name] = Type("struct", name=name)
+        self.typedefs[0]["fd_set"] = Type("struct", name="fd_set")
+        tm_fields = [Field(name, Type("int", signed=True)) for name in (
+            "tm_sec", "tm_min", "tm_hour", "tm_mday", "tm_mon", "tm_year",
+            "tm_wday", "tm_yday", "tm_isdst")]
+        tm_fields.extend([
+            Field("tm_gmtoff", Type("long", signed=True)),
+            Field("tm_zone", pointer_to(Type("char"))),
+        ])
+        self.typedefs[0]["tm"] = Type("struct", name="tm", fields=tm_fields, definition=True)
         for name in ("va_list", "__builtin_va_list"):
             self.typedefs[0][name] = pointer_to(Type("void"))
+        self.typedefs[0]["jmp_buf"] = Type("array", element=Type("int", signed=True),
+                                           length=Expr("constant", "48"))
+        self.typedefs[0]["sigjmp_buf"] = Type("array", element=Type("int", signed=True),
+                                              length=Expr("constant", "49"))
         for name in ("time_t", "clock_t", "off_t", "pid_t", "mode_t", "dev_t",
                      "ino_t", "nlink_t", "uid_t", "gid_t", "socklen_t", "sa_family_t",
                      "pthread_t", "pthread_mutex_t", "pthread_mutexattr_t", "pthread_cond_t",
@@ -156,6 +171,12 @@ class Checker:
             "log": (double_type, [double_type], False), "log10": (double_type, [double_type], False),
             "floor": (double_type, [double_type], False), "ceil": (double_type, [double_type], False),
             "time": (long_type, [pointer_to(long_type)], False),
+            "localtime": (pointer_to(self.typedefs[0]["tm"]), [pointer_to(long_type)], False),
+            "gmtime": (pointer_to(self.typedefs[0]["tm"]), [pointer_to(long_type)], False),
+            "setjmp": (int_type, [void_ptr], False), "_setjmp": (int_type, [void_ptr], False),
+            "longjmp": (void, [void_ptr, int_type], False),
+            "sigsetjmp": (int_type, [void_ptr, int_type], False),
+            "siglongjmp": (void, [void_ptr, int_type], False),
             "clock": (long_type, [], False), "difftime": (double_type, [long_type, long_type], False),
             "qsort": (void, None, True), "bsearch": (void_ptr, None, True),
             "rand": (int_type, [], False), "srand": (void, [Type("int", signed=False)], False),
@@ -217,6 +238,23 @@ class Checker:
         if typ is None:
             return None
         if typ.kind == "typedef":
+            key = ("typedef", typ.typedef_name or typ.name or "")
+        elif typ.kind in {"struct", "union", "enum"} and typ.name:
+            key = (typ.kind, typ.name)
+        else:
+            key = ("id", id(typ))
+        if key in self._resolving_types:
+            return typ
+        self._resolving_types.add(key)
+        try:
+            return self._resolve_type_uncached(typ)
+        finally:
+            self._resolving_types.remove(key)
+
+    def _resolve_type_uncached(self, typ: Type | None) -> Type | None:
+        if typ is None:
+            return None
+        if typ.kind == "typedef":
             name = typ.typedef_name or typ.name or ""
             resolved = self.lookup_typedef(name)
             if resolved is None:
@@ -235,6 +273,13 @@ class Checker:
             result.return_type = self.resolve_type(typ.return_type)
             result.params = [self.resolve_type(p) for p in (typ.params or [])] if typ.params is not None else None
             return result
+        if typ.kind in {"struct", "union"} and typ.fields is None and typ.name:
+            tag = self.lookup_tag(typ.name)
+            if tag is not None:
+                return tag
+            typedef = self.lookup_typedef(typ.name)
+            if typedef is not None and typedef is not typ:
+                return self.resolve_type(typedef)
         if typ.kind in {"struct", "union"} and typ.fields is not None:
             result = typ.copy()
             result.fields = []
@@ -545,7 +590,7 @@ class Checker:
     # ---- expressions ---------------------------------------------------
     def find_field(self, base: Type, name: str) -> Field | None:
         if base.fields is None and base.name:
-            base = self.lookup_tag(base.name) or base
+            base = self.resolve_type(base)
         for field in base.fields or []:
             if field.name == name:
                 return field
@@ -840,7 +885,7 @@ class Checker:
             if base.kind not in {"struct", "union"}:
                 self.error("member access requires struct or union", expression)
             if base.fields is None and base.name:
-                base = self.lookup_tag(base.name) or base
+                base = self.resolve_type(base)
             field = self.find_field(base, expression.value)
             if field is None:
                 self.error(f"no member named '{expression.value}' in {base}", expression)

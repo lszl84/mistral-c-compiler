@@ -73,6 +73,24 @@ class Preprocessor:
             "errno": "(*(__error()))",
         }.items():
             self.macros[name] = self._object_macro(name, text)
+        for name, text in {
+            "CHAR_BIT": "8", "SCHAR_MAX": "127", "SCHAR_MIN": "-128", "UCHAR_MAX": "255",
+            "SHRT_MAX": "32767", "SHRT_MIN": "-32768", "USHRT_MAX": "65535",
+            "INT_MAX": "2147483647", "INT_MIN": "-2147483648", "UINT_MAX": "4294967295",
+            "LONG_MAX": "9223372036854775807", "LONG_MIN": "-9223372036854775808",
+            "ULONG_MAX": "18446744073709551615", "LLONG_MAX": "9223372036854775807",
+            "LLONG_MIN": "-9223372036854775808", "ULLONG_MAX": "18446744073709551615",
+            "SIZE_MAX": "18446744073709551615", "PTRDIFF_MAX": "9223372036854775807",
+            "PTRDIFF_MIN": "-9223372036854775808", "INTPTR_MAX": "9223372036854775807",
+            "INTPTR_MIN": "-9223372036854775808", "UINTPTR_MAX": "18446744073709551615",
+            "INTMAX_MAX": "9223372036854775807", "INTMAX_MIN": "-9223372036854775808",
+            "UINTMAX_MAX": "18446744073709551615", "SIZEOF_CHAR": "1", "SIZEOF_SHORT": "2",
+            "SIZEOF_INT": "4", "SIZEOF_LONG": "8", "SIZEOF_LONG_LONG": "8",
+            "SIZEOF_VOID_P": "8", "SIZEOF_SIZE_T": "8", "SIZEOF_OFF_T": "8",
+            "SIZEOF_TIME_T": "8", "SIZEOF_CURL_OFF_T": "8", "SIZEOF_FLOAT": "4",
+            "SIZEOF_DOUBLE": "8", "SIZEOF_LONG_DOUBLE": "16",
+        }.items():
+            self.macros[name] = self._object_macro(name, text)
         self.define_directive("va_start(ap, last) __builtin_va_start(ap, last)", 1)
         self.define_directive("va_end(ap) __builtin_va_end(ap)", 1)
         self.define_directive("va_arg(ap, type) __builtin_va_arg(ap, type)", 1)
@@ -103,25 +121,37 @@ class Preprocessor:
         name = toks[0].value
         if len(toks) > 1 and toks[1].value == "(":
             # Parse as a function-like macro by reconstructing a directive.
-            self.define_directive(text, 1, filename)
+            # A command-line '=' separates the parameter list from the
+            # replacement; it is not part of the macro body.
+            equals = text.find("=")
+            directive = text if equals < 0 else text[:equals] + " " + text[equals + 1:]
+            self.define_directive(directive, 1, filename)
         else:
-            self.macros[name] = Macro(name, replacement=toks[1:])
+            replacement = toks[2:] if len(toks) > 1 and toks[1].value == "=" else toks[1:]
+            self.macros[name] = Macro(name, replacement=replacement)
 
     @staticmethod
     def _split_logical_lines(source: str):
-        """Yield (first_line_number, text) with backslash continuations joined."""
+        """Yield (first_line_number, text) with continuations and comments joined."""
         physical = source.splitlines(keepends=True)
         i = 0
         number = 1
+        in_comment = False
         while i < len(physical):
             first = number
             text = physical[i]
             number += 1
             i += 1
-            while text.rstrip("\r\n").endswith("\\") and i < len(physical):
-                text = text.rstrip("\r\n")[:-1] + physical[i]
+            in_comment = Preprocessor._comment_state(text, in_comment)
+            while i < len(physical) and (text.rstrip("\r\n").endswith("\\") or in_comment):
+                next_text = physical[i]
+                if text.rstrip("\r\n").endswith("\\"):
+                    text = text.rstrip("\r\n")[:-1] + next_text
+                else:
+                    text += next_text
                 number += 1
                 i += 1
+                in_comment = Preprocessor._comment_state(next_text, in_comment)
             yield first, text
 
     @staticmethod
@@ -203,6 +233,18 @@ class Preprocessor:
 
     def _inline_local_include(self, path: str) -> Preprocessed:
         if path in self.include_stack:
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    source = handle.read()
+            except OSError as error:
+                self.error(str(error), 1)
+            prefix = source[:4000]
+            guard = re.search(r'#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)', prefix)
+            if guard is None:
+                guard = re.search(r'#\s*if\s+!\s*defined\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)', prefix)
+            if (guard is not None and guard.group(1) in self.macros) or \
+                    re.search(r'#\s*pragma\s+once', prefix):
+                return Preprocessed([], [], [], "", [])
             self.error(f"recursive include of '{path}'", 1)
         try:
             with open(path, encoding="utf-8") as handle:
@@ -371,7 +413,7 @@ class Preprocessor:
                 continue
             if word == "include":
                 path, quoted = self._resolve_include(rest, line_number)
-                if path is not None and quoted:
+                if path is not None:
                     flush()
                     included = self._inline_local_include(path)
                     output_tokens.extend(token for token in included.tokens if token.kind != "EOF")
@@ -509,7 +551,8 @@ class Preprocessor:
             i += 1
         raise CompileError("unterminated macro invocation")
 
-    def _substitute(self, macro: Macro, args: list[list[Token]], invocation_line: int) -> list[Token]:
+    def _substitute(self, macro: Macro, args: list[list[Token]], invocation_line: int,
+                    disabled: frozenset[str] = frozenset()) -> list[Token]:
         params = macro.params or []
         mapping: dict[str, list[Token]] = {}
         for i, param in enumerate(params):
@@ -552,9 +595,11 @@ class Preprocessor:
                 if (i > 0 and repl[i - 1].value == "##") or (i + 1 < len(repl) and repl[i + 1].value == "##"):
                     result.extend(self._clone_token(t, invocation_line) for t in values)
                 else:
-                    expanded: list[Token] = []
-                    for value_tok in values:
-                        expanded.extend(self.expand_tokens([value_tok], frozenset({macro.name})))
+                    # Arguments used by ordinary substitution are prescanned as
+                    # a complete token sequence.  Expanding each token separately
+                    # loses a nested macro's following '(' and also incorrectly
+                    # disables the macro currently being substituted.
+                    expanded = self.expand_tokens(values, disabled)
                     result.extend(self._clone_token(t, invocation_line) for t in expanded)
                 i += 1
                 continue
@@ -606,6 +651,22 @@ class Preprocessor:
                 if macro is not None and name not in disabled:
                     if macro.params is None:
                         replacement = [self._clone_token(t, tok.line) for t in macro.replacement]
+                        # An object-like alias can end in a function-like macro
+                        # name.  The invocation's '(' belongs to the original
+                        # input, so rescan the alias together with that argument
+                        # list instead of expanding the alias in isolation.
+                        if (replacement and i + 1 < len(tokens)
+                                and tokens[i + 1].value == "("
+                                and replacement[-1].kind == "IDENT"):
+                            tail_name = replacement[-1].value
+                            tail_macro = self.macros.get(tail_name)
+                            if (tail_macro is not None and tail_macro.params is not None
+                                    and tail_name not in disabled):
+                                _, next_i = self._function_arguments(tokens, i + 1)
+                                replacement.extend(tokens[i + 1:next_i])
+                                result.extend(self.expand_tokens(replacement, disabled | {name}))
+                                i = next_i
+                                continue
                         result.extend(self.expand_tokens(replacement, disabled | {name}))
                         i += 1
                         continue
@@ -618,7 +679,7 @@ class Preprocessor:
                             self.error(f"macro '{name}' expects {expected} argument(s), got {len(args)}", tok.line, tok.column)
                         if macro.variadic and len(args) < expected:
                             self.error(f"macro '{name}' expects at least {expected} argument(s)", tok.line, tok.column)
-                        replacement = self._substitute(macro, args, tok.line)
+                        replacement = self._substitute(macro, args, tok.line, disabled)
                         result.extend(self.expand_tokens(replacement, disabled | {name}))
                         i = next_i
                         continue

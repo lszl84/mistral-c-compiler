@@ -96,6 +96,19 @@ The script downloads cJSON automatically if it is missing. Set `CJSON_DIR` to
 use another source location or `CJSON_BUILD_DIR` to change the output directory.
 The resulting test program returns zero and prints the cJSON demonstration JSON.
 
+## Building external zlib
+
+zlib is also kept outside the repository.  The build script downloads it if
+needed, compiles every library object with pycc, links `example` and `minigzip`
+with `ld`, and runs both the zlib test program and a gzip round trip:
+
+```sh
+targets/build_zlib.sh
+```
+
+Set `ZLIB_DIR` to use another source location or `ZLIB_BUILD_DIR` to change the
+output directory.  No system C compiler is used.
+
 ## Reference drafts
 
 Freely available WG14 drafts are in `reference/`:
@@ -119,6 +132,7 @@ Native tests compile and run programs using only pycc and the standard linker.
 
 ## Project porting status
 
-`targets/PORTING.md` records the successful native cJSON build and run.  The
-larger libpng, curl, SQLite, and Linux targets are not claimed as completed
-native ports; they require further backend and header-support work.
+`targets/PORTING.md` records the successful native cJSON build and run, and
+`targets/build_zlib.sh` reproduces the successful zlib `example` and `minigzip`
+round-trip tests.  The larger libpng and curl targets are not claimed as
+completed native ports; they require further backend and header-support work.

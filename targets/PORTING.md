@@ -56,7 +56,16 @@ targets/build_cjson.sh
 build/cjson/cjson_test
 ```
 
-The complete test suite passes with 20 tests, including an automated cJSON
-compile/link/run regression test.
+The complete test suite passes with 25 tests, including automated cJSON and
+native semantics compile/link/run regression tests.
 
-libpng, curl, SQLite, and the Linux kernel have not been ported.
+## zlib — built and tested successfully
+
+Source: external `../zlib` checkout (madler/zlib), downloaded separately and
+not tracked by this repository.  `targets/build_zlib.sh` compiles all library
+sources and the `example` and `minigzip` test programs with pycc, links them
+with `ld`, runs `example` to status 0, and verifies a gzip compression and
+decompression round trip.
+
+libpng and curl have not been completed as native ports.  Their frontend
+progress does not imply a working native build.

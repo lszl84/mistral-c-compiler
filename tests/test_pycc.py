@@ -60,6 +60,9 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_pointer_access(self):
         self.compile_and_run("native_pointer.c", 8)
 
+    def test_integer_pointer_relocation_and_varargs_semantics(self):
+        self.compile_and_run("native_semantics.c", 0)
+
     def test_switch_and_goto(self):
         self.compile_and_run("native_switch_goto.c", 4)
 
@@ -165,6 +168,30 @@ class FrontendTests(unittest.TestCase):
         compact = "".join(parsed.source.split())
         self.assertIn("intx=1;", compact)
         self.assertNotIn("intx=0;", compact)
+
+    def test_nested_macro_alias_and_argument_prescan(self):
+        source = (
+            "#define INNER(x) ((x) + 1)\n"
+            "#define OUTER(x) INNER(x)\n"
+            "#define ALIAS OUTER\n"
+            "int value = ALIAS(INNER(2));\n"
+        )
+        parsed = preprocess(source, "<test>")
+        compact = "".join(parsed.source.split())
+        self.assertNotIn("INNER", compact)
+        self.assertNotIn("OUTER", compact)
+        self.assertNotIn("ALIAS", compact)
+        Parser(parsed, "<test>").parse()
+
+    def test_command_line_definition_with_value(self):
+        result = pycc("-DANSWER=42", "-", "--frontend-only",
+                      input_text="int value = ANSWER;\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_longjmp_builtin_has_status_argument(self):
+        result = pycc("-", "--frontend-only",
+                      input_text="void f(jmp_buf buffer) { longjmp(buffer, 1); }\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_multiple_declarators_share_one_specifier(self):
         program = parse_source("struct S { int x; } a, b; int x, *y;\n")

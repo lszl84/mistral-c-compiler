@@ -60,10 +60,11 @@ class MachOObject:
             pcrel, length, external, reloc_type = 0, 2, 1, 6
         else:
             raise ValueError(f"unknown relocation kind {kind}")
-        if symbol is not None and not symbol.undefined and not symbol.external:
-            # Local relocations use the section ordinal in r_symbolnum.
-            index = 2 if symbol.data else 1
-            external = 0
+        # Keep symbol-table relocations for defined local symbols too.  A
+        # section-ordinal relocation would resolve every reference to the
+        # section base unless an additional addend were encoded in the
+        # instruction/data.  The assembler uses an external relocation with
+        # the local symbol's table index for exactly this reason.
         return index | (pcrel << 24) | (length << 25) | (external << 27) | (reloc_type << 28)
 
     def write(self) -> bytes:

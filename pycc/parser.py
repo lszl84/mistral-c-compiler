@@ -16,7 +16,7 @@ STORAGE = {
 }
 QUALIFIERS = {"const", "volatile", "restrict", "_Atomic"}
 BASE_WORDS = {
-    "void", "_Bool", "bool", "char", "short", "int", "long", "signed",
+    "void", "_Bool", "char", "short", "int", "long", "signed",
     "unsigned", "float", "double", "_Complex", "_Imaginary", "__int128",
 }
 
@@ -25,6 +25,7 @@ BASE_WORDS = {
 # typedef names even though it does not parse the header itself.
 BUILTIN_TYPEDEFS = {
     "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t", "intmax_t",
+    "bool",
     "uintmax_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t",
     "uint16_t", "uint32_t", "uint64_t", "int_least8_t", "int_least16_t",
     "int_least32_t", "int_least64_t", "uint_least8_t", "uint_least16_t",
@@ -39,7 +40,7 @@ BUILTIN_TYPEDEFS = {
     "sigset_t", "siginfo_t", "ucontext_t", "regmatch_t", "regex_t", "DIR",
     "glob_t", "wordexp_t", "pthread_attr_t", "pthread_barrier_t", "sem_t",
     "aio_addr", "aio_cb", "stat", "timespec", "timeval", "timezone",
-    "jmp_buf", "sigjmp_buf",
+    "jmp_buf", "sigjmp_buf", "fd_set",
 }
 
 
