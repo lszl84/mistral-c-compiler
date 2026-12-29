@@ -24,6 +24,15 @@ static int set_big(struct big *p) {
     return p->value;
 }
 
+static int sum10(int a, int b, int c, int d, int e, int f, int g, int h, int i, int j) {
+    return a + b + c + d + e + f + g + h + i + j;
+}
+
+static double sum9double(double a, double b, double c, double d, double e,
+                         double f, double g, double h, double i) {
+    return a + b + c + d + e + f + g + h + i;
+}
+
 int main(void) {
     struct big value;
     char buffer[64];
@@ -37,6 +46,8 @@ int main(void) {
     if (operations[1](20, 22) != 42) return 4;
     if (set_big(&value) != 42) return 5;
     if (sum(4, 1, 2, 3, 4) != 10) return 6;
+    if (sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) != 55) return 9;
+    if (sum9double(1, 2, 3, 4, 5, 6, 7, 8, 9) != 45.0) return 10;
     if (sprintf(buffer, "%s %d %.1f", "ok", 42, 1.5) < 0) return 7;
     if (buffer[0] != 'o' || buffer[1] != 'k') return 8;
     return 0;

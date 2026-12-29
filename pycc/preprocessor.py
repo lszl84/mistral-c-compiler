@@ -733,6 +733,15 @@ class Preprocessor:
         return bool(value)
 
 
+class _PPInt(int):
+    """Integer value with the C signedness/width needed by #if unary ops."""
+    def __new__(cls, value: int, unsigned: bool = False, bits: int = 32):
+        result = int.__new__(cls, value)
+        result.unsigned = unsigned
+        result.bits = bits
+        return result
+
+
 class _PPExpression:
     PRECEDENCE = {
         "||": 1, "&&": 2, "|": 3, "^": 4, "&": 5,
@@ -762,6 +771,9 @@ class _PPExpression:
 
     @staticmethod
     def number_value(text: str) -> int:
+        original = text
+        unsigned = bool(re.search(r"[uU]", original))
+        bits = 64 if re.search(r"[lL]", original) else 32
         text = text.replace("'", "")
         if text.lower().startswith("0x"):
             text = re.sub(r"[uUlL]+$", "", text)
@@ -769,12 +781,16 @@ class _PPExpression:
             text = re.sub(r"[uUlLfF]+$", "", text)
         try:
             if re.match(r"^0[xX][0-9a-fA-F]+$", text):
-                return int(text, 16)
-            if re.match(r"^0[bB][01]+$", text):
-                return int(text, 2)
-            if len(text) > 1 and text.startswith("0") and re.match(r"^0[0-7]+$", text):
-                return int(text, 8)
-            return int(text, 10)
+                value = int(text, 16)
+            elif re.match(r"^0[bB][01]+$", text):
+                value = int(text, 2)
+            elif len(text) > 1 and text.startswith("0") and re.match(r"^0[0-7]+$", text):
+                value = int(text, 8)
+            else:
+                value = int(text, 10)
+            if unsigned:
+                value &= (1 << bits) - 1
+            return _PPInt(value, unsigned, bits)
         except ValueError:
             raise ValueError(text)
 
@@ -837,6 +853,10 @@ class _PPExpression:
         if self.peek("!") or self.peek("~") or self.peek("-") or self.peek("+"):
             op = self.take().value
             value = self.unary()
+            if op == "~" and isinstance(value, _PPInt) and value.unsigned:
+                return _PPInt((~int(value)) & ((1 << value.bits) - 1), True, value.bits)
+            if op == "-" and isinstance(value, _PPInt) and value.unsigned:
+                return _PPInt((-int(value)) & ((1 << value.bits) - 1), True, value.bits)
             return {"!": int(not value), "~": ~value, "-": -value, "+": value}[op]
         return self.primary()
 

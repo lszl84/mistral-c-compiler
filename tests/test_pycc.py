@@ -63,6 +63,12 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_integer_pointer_relocation_and_varargs_semantics(self):
         self.compile_and_run("native_semantics.c", 0)
 
+    def test_bitfield_layout_and_access(self):
+        self.compile_and_run("native_bitfields.c", 0)
+
+    def test_integer_to_double_conversion(self):
+        self.compile_and_run("native_double_convert.c", 0)
+
     def test_switch_and_goto(self):
         self.compile_and_run("native_switch_goto.c", 4)
 

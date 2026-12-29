@@ -14,7 +14,7 @@ import re
 import struct
 import hashlib
 
-from .ast import Declaration, Expr, FunctionDef, Init, Param, Program, Stmt, Type
+from .ast import Declaration, Expr, Field, FunctionDef, Init, Param, Program, Stmt, Type
 from .errors import CompileError, SourceLocation
 from .native import integer_value, load_immediate, u32
 from .native_object import MachOObject, ObjectSymbol, ObjectRelocation
@@ -69,6 +69,10 @@ def lslv(rd: int, rn: int, rm: int) -> int:
 
 def asrv(rd: int, rn: int, rm: int) -> int:
     return rr(0x9AC02800, rd, rn, rm)
+
+
+def lsrv(rd: int, rn: int, rm: int) -> int:
+    return rr(0x9AC02400, rd, rn, rm)
 
 
 def add_imm(rd: int, rn: int, immediate: int) -> int:
@@ -223,6 +227,7 @@ class FunctionContext:
         self.continue_labels: list[str] = []
         self.switch_labels: list[dict[int, str]] = []
         self.va_entry_slot: int | None = None
+        self.va_stack_offset = 0
 
     def alloc_temp(self, count: int = 1) -> int:
         if self.temp_depth + count > 32:
@@ -260,6 +265,8 @@ class ScalarCompiler:
             "LONG_MIN": -(1 << 63), "ULONG_MAX": (1 << 64) - 1,
             "SIZE_MAX": (1 << 64) - 1, "CHAR_MAX": 127, "CHAR_MIN": -128,
             "CHAR_BIT": 8, "SIZEOF_CHAR": 1, "SIZEOF_SHORT": 2, "SIZEOF_INT": 4,
+            "DBL_MIN_10_EXP": -307, "DBL_MAX_10_EXP": 308,
+            "DBL_DIG": 15, "DBL_MANT_DIG": 53,
             "SIZEOF_LONG": 8, "SIZEOF_LONG_LONG": 8, "SIZEOF_VOID_P": 8,
             "SIZEOF_SIZE_T": 8, "SIZEOF_OFF_T": 8, "SIZEOF_TIME_T": 8,
             "SIZEOF_CURL_OFF_T": 8, "SIZEOF_FLOAT": 4, "SIZEOF_DOUBLE": 8,
@@ -320,6 +327,100 @@ class ScalarCompiler:
             return alignment
         return min(8, max(1, self.type_size(typ)))
 
+    def bitfield_width(self, field: Field) -> int | None:
+        declarator = field.declarator
+        if declarator is None or declarator.bitfield_width is None:
+            return None
+        width = integer_value(declarator.bitfield_width)
+        if width is None or width < 0:
+            self.error("native backend requires a constant nonnegative bitfield width", declarator)
+        return width
+
+    def struct_layout(self, typ: Type) -> tuple[list[tuple[Field, int, int | None, int | None]], int, int]:
+        """Return (field, byte offset, bit offset, bit width) and struct size."""
+        typ = self.resolve_type(typ)
+        if typ is None or typ.kind not in {"struct", "union"}:
+            self.error("native layout requires a struct or union")
+        entries: list[tuple[Field, int, int | None, int | None]] = []
+        alignment = 1
+        if typ.kind == "union":
+            size = 0
+            for field in typ.fields or []:
+                field_type = self.resolve_type(field.type)
+                field_alignment = self.type_alignment(field_type)
+                alignment = max(alignment, field_alignment)
+                width = self.bitfield_width(field)
+                if width is None:
+                    entries.append((field, 0, None, None))
+                    size = max(size, self.type_size(field_type))
+                else:
+                    entries.append((field, 0, 0, width))
+                    size = max(size, self.type_size(field_type))
+            return entries, self.align(size, alignment), alignment
+
+        offset = 0
+        bit_unit_offset: int | None = None
+        bit_unit_size = 0
+        bit_used = 0
+        bit_unit_kind = None
+        for field in typ.fields or []:
+            field_type = self.resolve_type(field.type)
+            field_alignment = self.type_alignment(field_type)
+            alignment = max(alignment, field_alignment)
+            width = self.bitfield_width(field)
+            if width is not None:
+                unit_size = self.type_size(field_type)
+                if width > unit_size * 8:
+                    self.error("native backend bitfield exceeds its underlying type", field.declarator)
+                if width == 0:
+                    if bit_unit_offset is not None:
+                        offset = bit_unit_offset + bit_unit_size
+                        bit_unit_offset = None
+                    offset = self.align(offset, field_alignment)
+                    entries.append((field, offset, 0, 0))
+                    continue
+                kind = (field_type.kind, field_type.signed)
+                if (bit_unit_offset is None or bit_unit_kind != kind or
+                        bit_used + width > bit_unit_size * 8):
+                    if bit_unit_offset is not None:
+                        offset = bit_unit_offset + bit_unit_size
+                    offset = self.align(offset, field_alignment)
+                    bit_unit_offset = offset
+                    bit_unit_size = unit_size
+                    bit_used = 0
+                    bit_unit_kind = kind
+                entries.append((field, bit_unit_offset, bit_used, width))
+                bit_used += width
+                offset = bit_unit_offset + bit_unit_size
+            else:
+                if bit_unit_offset is not None:
+                    offset = bit_unit_offset + bit_unit_size
+                    bit_unit_offset = None
+                offset = self.align(offset, field_alignment)
+                entries.append((field, offset, None, None))
+                offset += self.type_size(field_type)
+        return entries, self.align(offset, alignment), alignment
+
+    def bitfield_info(self, typ: Type | None, name: str):
+        typ = self.resolve_type(typ)
+        if typ is not None and typ.kind == "pointer":
+            typ = self.resolve_type(typ.element)
+        if typ is not None and typ.kind == "array":
+            typ = self.resolve_type(typ.element)
+        if typ is None or typ.kind not in {"struct", "union"}:
+            return None
+        for field, offset, bit_offset, width in self.struct_layout(typ)[0]:
+            if field.name == name and width is not None:
+                return offset, bit_offset or 0, width, field.type
+        return None
+
+    def member_bitfield_info(self, expression: Expr, context: FunctionContext):
+        if expression.kind != "member":
+            return None
+        base = expression.children[0]
+        base_type = base.extra.get("type") or context.types.get(base.value)
+        return self.bitfield_info(base_type, expression.value)
+
     def type_size(self, typ: Type | None) -> int:
         typ = self.resolve_type(typ)
         if typ is None:
@@ -331,21 +432,10 @@ class ScalarCompiler:
         if typ.kind in {"int", "enum", "float"}:
             return 4
         if typ.kind == "array":
-            length = integer_value(typ.length) if typ.length is not None else 0
+            length = self.native_integer(typ.length) if typ.length is not None else 0
             return (length or 0) * self.type_size(typ.element)
         if typ.kind in {"struct", "union"}:
-            fields = typ.fields or []
-            if typ.kind == "union":
-                size = max((self.type_size(field.type) for field in fields), default=0)
-                alignment = self.type_alignment(typ)
-                return self.align(size, alignment)
-            offset = 0
-            alignment = 1
-            for field in fields:
-                field_alignment = self.type_alignment(field.type)
-                alignment = max(alignment, field_alignment)
-                offset = self.align(offset, field_alignment) + self.type_size(field.type)
-            return self.align(offset, alignment)
+            return self.struct_layout(typ)[1]
         # pointers, long, double, functions, and other scalar slots
         return 8
 
@@ -377,9 +467,7 @@ class ScalarCompiler:
             types[name] = typ
             offset += self.type_size(typ) if aggregate else 8
 
-        for index, param in enumerate(function.params):
-            if index >= 8 and param.name:
-                self.error("native backend currently supports at most eight integer/pointer parameters", param)
+        for param in function.params:
             add(param.name, param.type, param, aggregate=True)
             param_symbol = getattr(param, "symbol", None)
             param_key = id(param_symbol) if param_symbol is not None else id(param)
@@ -506,6 +594,15 @@ class ScalarCompiler:
         if number is not None:
             self.write_data_scalar(base, typ, number)
 
+    def write_data_bitfield(self, offset: int, bit_offset: int, width: int,
+                            unit_size: int, value: int) -> None:
+        unit = int.from_bytes(self.data[offset:offset + unit_size], "little")
+        value_mask = (1 << width) - 1 if width < 64 else (1 << 64) - 1
+        field_mask = value_mask << bit_offset
+        unit_mask = (1 << (unit_size * 8)) - 1
+        unit = (unit & (unit_mask & ~field_mask)) | ((value & value_mask) << bit_offset)
+        self.data[offset:offset + unit_size] = unit.to_bytes(unit_size, "little")
+
     def initialize_data_aggregate(self, typ: Type, init, base: int) -> None:
         typ = self.resolve_type(typ)
         if typ.kind == "array":
@@ -522,6 +619,17 @@ class ScalarCompiler:
                     if designator == "field":
                         field = next((item for item in fields if item.name == name), None)
                 if field is None:
+                    continue
+                bitfield = self.bitfield_info(typ, field.name)
+                if bitfield is not None:
+                    offset, bit_offset, width, field_type = bitfield
+                    value_node = child.value
+                    if value_node is None and child.children:
+                        value_node = child.children[0].value
+                    value = self.native_integer(value_node) if value_node is not None else None
+                    if value is not None:
+                        self.write_data_bitfield(base + offset, bit_offset, width,
+                                                 self.type_size(field_type), value)
                     continue
                 offset, field_type = self.field_info(typ, field.name)
                 self.initialize_data_child(field_type, child, base + offset)
@@ -645,11 +753,31 @@ class ScalarCompiler:
                            data=bytes(self.data), data_symbols=self.data_symbols,
                            data_relocations=self.data_relocations).write()
 
+    def parameter_stack_bytes(self, function: FunctionDef) -> int:
+        integer_argument = 0
+        double_argument = 0
+        stack_bytes = 0
+        for param in function.params:
+            if self.is_double_type(param.type):
+                if double_argument < 8:
+                    double_argument += 1
+                else:
+                    stack_bytes += 8
+            else:
+                if integer_argument < 8:
+                    integer_argument += 1
+                else:
+                    stack_bytes += 8
+        return stack_bytes
+
     def emit_function(self, function: FunctionDef) -> None:
         slots, local_types, local_bytes, static_symbols = self.collect_locals(function)
         function_type = self.resolve_type(function.declarator.resolved_type)
+        variadic = function_type is not None and function_type.variadic
+        stack_bytes = self.parameter_stack_bytes(function)
         va_entry_slot = None
-        if function_type is not None and function_type.variadic:
+        if variadic or stack_bytes:
+            # Save the incoming SP for stack parameters and for va_start.
             va_entry_slot = self.align(local_bytes, 8)
             local_bytes = va_entry_slot + 8
         # Locals, temporary expression storage, saved LR, and alignment.
@@ -665,7 +793,7 @@ class ScalarCompiler:
         self.builder.label("func_" + function.name)
         if va_entry_slot is not None:
             # MOV cannot encode SP as its source register; use ADD for the
-            # entry-stack pointer saved for va_start.
+            # entry-stack pointer saved for stack parameters and va_start.
             self.builder.emit(add_imm(9, SP, 0))
         self.emit_stack_sub(frame_size)
         self.builder.emit(str_reg(LR, SP, frame_size - 8))
@@ -673,24 +801,35 @@ class ScalarCompiler:
             self.builder.emit(str_reg(9, SP, va_entry_slot))
         integer_argument = 0
         double_argument = 0
+        stack_offset = 0
         for param in function.params:
-            if not param.name:
-                continue
             param_type = self.resolve_type(param.type)
             param_symbol = getattr(param, "symbol", None)
             param_key = id(param_symbol) if param_symbol is not None else id(param)
-            param_slot = context.symbol_slots.get(param_key, slots[param.name])
+            param_slot = (context.symbol_slots.get(param_key, slots[param.name])
+                          if param.name else None)
             if self.is_double_type(param_type):
-                if double_argument >= 8:
-                    self.error("native backend supports at most eight double parameters", param)
-                self.builder.emit(fmov_x_from_d(0, double_argument))
-                self.builder.emit(str_reg(0, SP, param_slot))
-                double_argument += 1
+                if double_argument < 8:
+                    if param.name:
+                        self.builder.emit(fmov_x_from_d(0, double_argument))
+                        self.builder.emit(str_reg(0, SP, param_slot))
+                    double_argument += 1
+                else:
+                    if param.name:
+                        self.builder.emit(ldr(0, 9, stack_offset))
+                        self.builder.emit(str_reg(0, SP, param_slot))
+                    stack_offset += 8
             else:
-                if integer_argument >= 8:
-                    self.error("native backend supports at most eight integer parameters", param)
-                self.builder.emit(str_reg(integer_argument, SP, param_slot))
-                integer_argument += 1
+                if integer_argument < 8:
+                    if param.name:
+                        self.builder.emit(str_reg(integer_argument, SP, param_slot))
+                    integer_argument += 1
+                else:
+                    if param.name:
+                        self.builder.emit(ldr(0, 9, stack_offset))
+                        self.builder.emit(str_reg(0, SP, param_slot))
+                    stack_offset += 8
+        context.va_stack_offset = stack_offset
         self.emit_statement(context, function.body)
         # Falling off a non-void function is undefined C behavior; returning zero
         # is a deterministic backend choice for this subset.
@@ -735,7 +874,11 @@ class ScalarCompiler:
             if statement.children:
                 self.emit_expr(context, statement.children[0])
                 if self.is_double_type(context.function.return_type):
+                    self.emit_to_double(statement.children[0].extra.get("type"))
                     b.emit(fmov_d_from_x(0, 0))
+                else:
+                    self.emit_from_double(context.function.return_type,
+                                          statement.children[0].extra.get("type"))
             self.emit_epilogue(context)
             return
         if kind == "if":
@@ -913,6 +1056,21 @@ class ScalarCompiler:
                         self.error(f"unknown initializer field '{value}'", child)
                 if field is None:
                     self.error("too many aggregate initializer elements", child)
+                bitfield = self.bitfield_info(typ, field.name)
+                if bitfield is not None:
+                    child_offset, _, _, _ = bitfield
+                    destination = context.alloc_temp()
+                    b.emit(ldr(0, SP, base_temp))
+                    self.emit_address_offset(0, 0, child_offset)
+                    b.emit(str_reg(0, SP, destination))
+                    value_node = child.value
+                    if value_node is None and child.children:
+                        value_node = child.children[0].value
+                    if value_node is not None:
+                        self.emit_bitfield_store(context, None, value_node, bitfield,
+                                                 address_temp=destination)
+                    context.release_temp()
+                    continue
                 child_offset, child_type = self.field_info(typ, field.name)
                 self.emit_initializer_child(context, child_type, child, base_temp, child_offset)
             return
@@ -968,6 +1126,10 @@ class ScalarCompiler:
             else:
                 value_temp = context.alloc_temp()
                 self.emit_expr(context, child.value)
+                if self.is_double_type(typ):
+                    self.emit_to_double(child.value.extra.get("type"))
+                else:
+                    self.emit_from_double(typ, child.value.extra.get("type"))
                 b.emit(str_reg(0, SP, value_temp))
                 b.emit(ldr(1, SP, value_temp))
                 b.emit(ldr(0, SP, destination))
@@ -1001,6 +1163,10 @@ class ScalarCompiler:
             else:
                 value_temp = context.alloc_temp()
                 self.emit_expr(context, initializer.value)
+                if self.is_double_type(typ):
+                    self.emit_to_double(initializer.value.extra.get("type"))
+                else:
+                    self.emit_from_double(typ, initializer.value.extra.get("type"))
                 self.builder.emit(str_reg(0, SP, value_temp))
                 self.emit_address_offset(0, SP, slot)
                 self.builder.emit(ldr(1, SP, value_temp))
@@ -1014,19 +1180,15 @@ class ScalarCompiler:
             typ = self.resolve_type(typ.element)
         if typ is None or typ.kind not in {"struct", "union"}:
             self.error(f"member '{name}' requires a struct or union")
-        offset = 0
-        for field in typ.fields or []:
-            field_alignment = self.type_alignment(field.type)
-            current = 0 if typ.kind == "union" else self.align(offset, field_alignment)
+        for field, offset, _, _ in self.struct_layout(typ)[0]:
             if field.name == name:
-                return current, field.type
+                return offset, field.type
             if field.name == "<anonymous>":
                 try:
                     nested_offset, nested_type = self.field_info(field.type, name)
-                    return current + nested_offset, nested_type
+                    return offset + nested_offset, nested_type
                 except CompileError:
                     pass
-            offset = current + self.type_size(field.type)
         self.error(f"no member named '{name}' in native aggregate")
         raise AssertionError
 
@@ -1132,14 +1294,93 @@ class ScalarCompiler:
         else:
             self.error("native backend cannot store aggregate value directly")
 
+    def emit_load_unit(self, register: int, base: int, size: int) -> None:
+        if size == 8:
+            self.builder.emit(ldr(register, base))
+        elif size == 4:
+            self.builder.emit(0xB9400000 | (base << 5) | register)
+        elif size == 2:
+            self.builder.emit(0x79400000 | (base << 5) | register)
+        elif size == 1:
+            self.builder.emit(0x39400000 | (base << 5) | register)
+        else:
+            self.error("native backend cannot load this bitfield storage unit")
+
+    def emit_store_unit(self, register: int, base: int, size: int) -> None:
+        if size == 8:
+            self.builder.emit(str_reg(register, base))
+        elif size == 4:
+            self.builder.emit(0xB9000000 | (base << 5) | register)
+        elif size == 2:
+            self.builder.emit(0x79000000 | (base << 5) | register)
+        elif size == 1:
+            self.builder.emit(0x39000000 | (base << 5) | register)
+        else:
+            self.error("native backend cannot store this bitfield storage unit")
+
+    def emit_bitfield_load(self, info) -> None:
+        _, bit_offset, width, typ = info
+        b = self.builder
+        self.emit_load_unit(0, 0, self.type_size(typ))
+        if bit_offset:
+            b.emit_many(load_immediate(1, bit_offset))
+            b.emit(lsrv(0, 0, 1))
+        mask = (1 << width) - 1 if width < 64 else (1 << 64) - 1
+        b.emit_many(load_immediate(1, mask))
+        b.emit(and_reg(0, 0, 1))
+        if typ.signed is True and width < 64:
+            b.emit_many(load_immediate(1, 64 - width))
+            b.emit(lslv(0, 0, 1))
+            b.emit(asrv(0, 0, 1))
+
+    def emit_bitfield_store(self, context: FunctionContext, target: Expr | None,
+                            value: Expr, info, address_temp: int | None = None) -> None:
+        _, bit_offset, width, typ = info
+        b = self.builder
+        unit_size = self.type_size(typ)
+        value_temp = context.alloc_temp()
+        self.emit_expr(context, value)
+        b.emit(str_reg(0, SP, value_temp))
+        if address_temp is None:
+            self.emit_lvalue_address(context, target)
+            b.emit(mov_reg(3, 0))
+        else:
+            b.emit(ldr(3, SP, address_temp))
+        self.emit_load_unit(1, 3, unit_size)
+        field_mask = ((1 << width) - 1 if width < 64 else (1 << 64) - 1) << bit_offset
+        unit_mask = (1 << (unit_size * 8)) - 1
+        b.emit_many(load_immediate(2, unit_mask & ~field_mask))
+        b.emit(and_reg(1, 1, 2))
+        b.emit(ldr(0, SP, value_temp))
+        value_mask = (1 << width) - 1 if width < 64 else (1 << 64) - 1
+        b.emit_many(load_immediate(2, value_mask))
+        b.emit(and_reg(0, 0, 2))
+        if bit_offset:
+            b.emit_many(load_immediate(2, bit_offset))
+            b.emit(lslv(0, 0, 2))
+        b.emit(or_reg(1, 1, 0))
+        self.emit_store_unit(1, 3, unit_size)
+        b.emit(ldr(0, SP, value_temp))
+        b.emit_many(load_immediate(2, value_mask))
+        b.emit(and_reg(0, 0, 2))
+        if typ.signed is True and width < 64:
+            b.emit_many(load_immediate(1, 64 - width))
+            b.emit(lslv(0, 0, 1))
+            b.emit(asrv(0, 0, 1))
+        context.release_temp()
+
     def native_integer(self, expression: Expr):
         value = integer_value(expression)
         if value is not None:
             return value
         if expression.kind == "name":
             symbol = expression.extra.get("symbol")
+            if symbol is None and self.checker is not None:
+                symbol = self.checker.lookup(expression.value)
             if symbol is not None and symbol.value is not None:
                 return symbol.value
+            if expression.value in self.integer_constants:
+                return self.integer_constants[expression.value]
         if expression.kind == "cast":
             return self.native_integer(expression.children[0])
         return None
@@ -1147,6 +1388,16 @@ class ScalarCompiler:
     def is_double_type(self, typ: Type | None) -> bool:
         typ = self.resolve_type(typ)
         return typ is not None and typ.kind in {"double", "long_double"}
+
+    def emit_to_double(self, source_type: Type | None) -> None:
+        if not self.is_double_type(source_type):
+            self.builder.emit(scvtf_d_from_x(0, 0))
+            self.builder.emit(fmov_x_from_d(0, 0))
+
+    def emit_from_double(self, target_type: Type | None, source_type: Type | None) -> None:
+        if self.is_double_type(source_type) and not self.is_double_type(target_type):
+            self.builder.emit(fmov_d_from_x(0, 0))
+            self.builder.emit(fcvtzs_x_from_d(0, 0))
 
     def is_integer_type(self, typ: Type | None) -> bool:
         typ = self.resolve_type(typ)
@@ -1216,8 +1467,10 @@ class ScalarCompiler:
         b = self.builder
         temporary = context.alloc_temp()
         self.emit_expr(context, left)
+        self.emit_to_double(left.extra.get("type"))
         b.emit(str_reg(0, SP, temporary))
         self.emit_expr(context, right)
+        self.emit_to_double(right.extra.get("type"))
         b.emit(ldr(1, SP, temporary))
         context.release_temp()
         b.emit(fmov_d_from_x(1, 1))
@@ -1374,7 +1627,11 @@ class ScalarCompiler:
             self.error(f"native backend cannot resolve variable '{expression.value}'", expression)
             return
         if kind in {"member", "subscript"}:
+            bitfield = self.member_bitfield_info(expression, context) if kind == "member" else None
             self.emit_lvalue_address(context, expression)
+            if bitfield is not None:
+                self.emit_bitfield_load(bitfield)
+                return
             typ = self.resolve_type(expression.extra.get("type"))
             if typ is not None and typ.kind in {"struct", "union", "array"}:
                 return
@@ -1392,6 +1649,10 @@ class ScalarCompiler:
                 b.emit(fcvtzs_x_from_d(0, 0))
             if self.is_integer_type(target_type):
                 self.normalize_integer(target_type)
+            return
+        if kind == "offsetof":
+            offset, _ = self.field_info(expression.extra["type_name"], expression.extra["member"])
+            b.emit_many(load_immediate(0, offset))
             return
         if kind == "sizeof":
             if expression.children[0].kind == "string":
@@ -1555,8 +1816,16 @@ class ScalarCompiler:
             self.emit_aggregate_copy(context, target_type, temporary, temporary + 8)
             context.release_temp(2)
             return
+        bitfield = self.member_bitfield_info(target, context)
+        if bitfield is not None:
+            self.emit_bitfield_store(context, target, value, bitfield)
+            return
         temporary = context.alloc_temp()
         self.emit_expr(context, value)
+        if self.is_double_type(target_type):
+            self.emit_to_double(value.extra.get("type"))
+        else:
+            self.emit_from_double(target_type, value.extra.get("type"))
         b.emit(str_reg(0, SP, temporary))
         self.emit_lvalue_address(context, target)
         b.emit(ldr(1, SP, temporary))
@@ -1690,6 +1959,8 @@ class ScalarCompiler:
             self.emit_lvalue_address(context, expression.children[1])
             b.emit(str_reg(0, SP, temporary))
             b.emit(ldr(1, SP, context.va_entry_slot))
+            if context.va_stack_offset:
+                self.emit_address_offset(1, 1, context.va_stack_offset)
             b.emit(ldr(0, SP, temporary))
             b.emit(str_reg(1, 0))
             context.release_temp()
@@ -1762,8 +2033,8 @@ class ScalarCompiler:
             function_type = callee_type.element
         variadic = bool(function_type is not None and function_type.variadic)
         named_count = len(expected_params or []) if variadic else len(args)
-        if len(args) > 8:
-            self.error("native backend currently supports at most eight call arguments", expression)
+        if len(args) > 32:
+            self.error("native backend currently supports at most 32 call arguments", expression)
         temporary = context.alloc_temp(len(args) + (0 if direct else 1) or 1)
         argument_base = temporary if direct else temporary + 8
         b = self.builder
@@ -1785,30 +2056,31 @@ class ScalarCompiler:
             b.emit(ldr(16, SP, temporary))
         integer_argument = 0
         double_argument = 0
+        stack_offset = 0
+        stack_arguments: list[tuple[int, int]] = []
         for index, arg in enumerate(args):
-            if variadic and index >= named_count:
-                continue
+            optional = variadic and index >= named_count
             expected_type = expected_params[index].type if expected_params is not None and index < len(expected_params) else arg.extra.get("type")
-            if self.is_double_type(expected_type):
-                if double_argument >= 8:
-                    self.error("native backend supports at most eight named double parameters", expression)
+            double = self.is_double_type(expected_type)
+            if not optional and double and double_argument < 8:
                 b.emit(ldr(15, SP, argument_base + index * 8))
                 b.emit(fmov_d_from_x(double_argument, 15))
                 double_argument += 1
-            else:
-                if integer_argument >= 8:
-                    self.error("native backend supports at most eight named integer parameters", expression)
+            elif not optional and not double and integer_argument < 8:
                 b.emit(ldr(integer_argument, SP, argument_base + index * 8))
                 integer_argument += 1
-        if variadic:
-            # Named arguments use the ordinary register convention.  Only
-            # optional arguments use Darwin's variadic stack convention.
-            variadic_count = max(0, len(args) - named_count)
-            outgoing = self.align(max(16, variadic_count * 8), 16)
-            b.emit(sub_imm(SP, SP, outgoing))
-            for index in range(named_count, len(args)):
+            else:
+                # Optional variadic arguments always use the Darwin stack
+                # convention.  Other arguments use it after their register
+                # class is exhausted.
+                stack_arguments.append((index, stack_offset))
+                stack_offset += 8
+        outgoing = self.align(stack_offset, 16)
+        if outgoing:
+            self.emit_stack_sub(outgoing)
+            for index, offset in stack_arguments:
                 b.emit(ldr(15, SP, outgoing + argument_base + index * 8))
-                b.emit(str_reg(15, SP, (index - named_count) * 8))
+                b.emit(str_reg(15, SP, offset))
         if not direct:
             b.emit(blr(16))
         elif local_function is not None:
@@ -1816,7 +2088,7 @@ class ScalarCompiler:
         else:
             b.branch("bl_ext", "_" + callee.value)
         if outgoing:
-            b.emit(add_imm(SP, SP, outgoing))
+            self.emit_stack_add(outgoing)
         context.release_temp(len(args) + (0 if direct else 1) or 1)
         if self.is_double_type(return_type):
             b.emit(fmov_x_from_d(0, 0))

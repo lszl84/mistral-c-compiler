@@ -109,6 +109,20 @@ targets/build_zlib.sh
 Set `ZLIB_DIR` to use another source location or `ZLIB_BUILD_DIR` to change the
 output directory.  No system C compiler is used.
 
+## Building external libpng
+
+libpng is kept outside the repository as well.  `targets/build_libpng.sh`
+uses the prebuilt `pnglibconf.h` when necessary, rebuilds zlib, compiles the
+libpng library and `pngtest.c` with pycc, links everything with `ld`, and runs
+the libpng test suite:
+
+```sh
+targets/build_libpng.sh
+```
+
+Set `LIBPNG_DIR` or `LIBPNG_BUILD_DIR` to override the source or output
+locations.  The test finishes with `libpng passes test` and status 0.
+
 ## Reference drafts
 
 Freely available WG14 drafts are in `reference/`:
@@ -133,6 +147,6 @@ Native tests compile and run programs using only pycc and the standard linker.
 ## Project porting status
 
 `targets/PORTING.md` records the successful native cJSON build and run, and
-`targets/build_zlib.sh` reproduces the successful zlib `example` and `minigzip`
-round-trip tests.  The larger libpng and curl targets are not claimed as
-completed native ports; they require further backend and header-support work.
+`targets/build_zlib.sh` and `targets/build_libpng.sh` reproduce the successful
+zlib and libpng test runs.  The curl target is not claimed as a completed native
+port; it requires further backend and header-support work.

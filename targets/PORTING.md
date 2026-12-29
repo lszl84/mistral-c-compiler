@@ -56,7 +56,7 @@ targets/build_cjson.sh
 build/cjson/cjson_test
 ```
 
-The complete test suite passes with 25 tests, including automated cJSON and
+The complete test suite passes with 27 tests, including automated cJSON and
 native semantics compile/link/run regression tests.
 
 ## zlib — built and tested successfully
@@ -67,5 +67,13 @@ sources and the `example` and `minigzip` test programs with pycc, links them
 with `ld`, runs `example` to status 0, and verifies a gzip compression and
 decompression round trip.
 
-libpng and curl have not been completed as native ports.  Their frontend
-progress does not imply a working native build.
+## libpng — built and tested successfully
+
+Source: external `../libpng` checkout, downloaded separately and not tracked by
+this repository.  `targets/build_libpng.sh` rebuilds zlib, compiles all libpng
+library sources and `pngtest.c` with pycc, links them with `ld`, and runs
+`pngtest` against the bundled PNG.  It finishes with `libpng passes test` and
+status 0.
+
+curl has not been completed as a native port.  Its frontend progress does not
+imply a working native build.
