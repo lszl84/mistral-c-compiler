@@ -28,7 +28,9 @@ TYPEOF_WORDS = {"typeof", "__typeof__", "typeof_unqual", "__typeof_unqual__"}
 # typedef names even though it does not parse the header itself.
 BUILTIN_TYPEDEFS = {
     "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t", "intmax_t",
-    "bool",
+    "bool", "memory_order", "atomic_bool", "atomic_char", "atomic_schar", "atomic_uchar",
+    "atomic_short", "atomic_ushort", "atomic_int", "atomic_uint", "atomic_long", "atomic_ulong",
+    "atomic_llong", "atomic_ullong", "atomic_size_t",
     "uintmax_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t",
     "uint16_t", "uint32_t", "uint64_t", "int_least8_t", "int_least16_t",
     "int_least32_t", "int_least64_t", "uint_least8_t", "uint_least16_t",

@@ -291,6 +291,7 @@ class ScalarCompiler:
         self.builder = CodeBuilder()
         self.functions: dict[str, FunctionDef] = {}
         self.external_declarations: set[str] = set()
+        self.atomic_stub_names: set[str] = set()
         self.checker = getattr(program, "checker", None)
         self.translation_id = hashlib.sha1(filename.encode("utf-8")).hexdigest()[:10]
         self.data = bytearray()
@@ -910,6 +911,11 @@ class ScalarCompiler:
                     continue
             self.error("native backend currently requires function definitions and prototypes only", external)
         if self.checker is not None:
+            for name in ("atomic_thread_fence", "atomic_signal_fence",
+                         "__atomic_thread_fence", "__atomic_signal_fence"):
+                if name in self.checker.scopes[0] and name not in self.functions:
+                    self.atomic_stub_names.add(name)
+        if self.checker is not None:
             stream_symbols = {"stdin": "__stdinp", "stdout": "__stdoutp", "stderr": "__stderrp"}
             for name, symbol in self.checker.scopes[0].items():
                 if name in stream_symbols and name not in self.global_symbols:
@@ -946,6 +952,9 @@ class ScalarCompiler:
 
         for function in self.functions.values():
             self.emit_function(function)
+        for name in sorted(self.atomic_stub_names):
+            self.builder.label("func_" + name)
+            self.builder.emit(0xD65F03C0)  # ret
         code, offsets = self.builder.build()
         symbols = []
         if include_start:
@@ -1392,8 +1401,8 @@ class ScalarCompiler:
                 self.emit_expr(context, child.value)
                 b.emit(str_reg(0, SP, source))
                 self.emit_aggregate_copy(context, target, destination, source)
-                context.release_temp(source)
-                context.release_temp(destination)
+                context.release_temp()
+                context.release_temp()
             elif child.value is not None or child.children:
                 self.emit_initializer_child(context, target, child, base_temp, offset)
 
@@ -1583,6 +1592,11 @@ class ScalarCompiler:
         b = self.builder
         if kind == "name":
             symbol = expression.extra.get("symbol")
+            if (symbol is not None and symbol.kind == "function") or \
+                    expression.value in self.functions or expression.value in self.external_declarations or \
+                    expression.value in self.atomic_stub_names:
+                self.emit_function_address(expression.value)
+                return
             key = id(symbol) if symbol is not None else None
             if key in context.reference_params:
                 b.emit(ldr(0, SP, context.symbol_slots[key]))
@@ -1660,9 +1674,9 @@ class ScalarCompiler:
         elif size == 2:
             # Signed short/char loads must sign-extend into the 64-bit slot;
             # unsigned loads use the ordinary zero-extending forms.
-            self.builder.emit(0x79C00000 if typ and typ.signed is True else 0x79400000)
+            self.builder.emit(0x79800000 if typ and typ.signed is True else 0x79400000)
         elif size == 1:
-            self.builder.emit(0x39C00000 if typ and typ.signed is True else 0x39400000)
+            self.builder.emit(0x39800000 if typ and typ.signed is True else 0x39400000)
         else:
             self.error("native backend cannot load aggregate value directly")
 
@@ -2109,7 +2123,7 @@ class ScalarCompiler:
         self.builder.address("add_addr", symbol.name, rd=0, rn=0)
 
     def emit_function_address(self, name: str) -> None:
-        if name in self.functions:
+        if name in self.functions or name in self.atomic_stub_names:
             self.builder.address("adr", "func_" + name, rd=0)
         else:
             self.builder.address("got_adrp", "_" + name, rd=0)
@@ -2703,12 +2717,151 @@ class ScalarCompiler:
         b.emit(mov_reg(0, 1))
         context.release_temp(3)
 
+    def emit_atomic_builtin(self, context: FunctionContext, expression: Expr) -> None:
+        from .checker import ATOMIC_INT_BUILTINS, ATOMIC_VALUE_BUILTINS, ATOMIC_VOID_BUILTINS
+        b = self.builder
+        name = expression.children[0].value
+        args = expression.children[1:]
+        if not args:
+            self.error("atomic builtin requires an object argument", expression)
+        base = context.alloc_temp(len(args))
+        for index, arg in enumerate(args):
+            self.emit_expr(context, arg)
+            b.emit(str_reg(0, SP, base + index * 8))
+        pointer_type = self.resolve_type(args[0].extra.get("type"))
+        target = self.resolve_type(pointer_type.element) if pointer_type is not None and pointer_type.kind == "pointer" else Type("int", signed=True)
+        if target is None:
+            self.error("atomic builtin requires a scalar object", expression)
+        ptr = base
+        if name == "__atomic_store_n" and target.kind in {"struct", "union"}:
+            destination = context.alloc_temp()
+            source = context.alloc_temp()
+            b.emit(ldr(0, SP, ptr))
+            b.emit(str_reg(0, SP, destination))
+            b.emit(ldr(0, SP, base + 8))
+            b.emit(str_reg(0, SP, source))
+            self.emit_aggregate_copy(context, target, destination, source)
+            context.release_temp()
+            context.release_temp()
+            context.release_temp(len(args))
+            return
+        if target.kind in {"struct", "union", "array", "function"}:
+            self.error("atomic builtin requires a scalar object", expression)
+        if name in ATOMIC_VOID_BUILTINS:
+            if name == "__atomic_store_n":
+                b.emit(ldr(0, SP, ptr))
+                b.emit(ldr(1, SP, base + 8))
+                self.emit_store_type(target)
+            # Fences are no-ops in this single-threaded runtime model.
+            context.release_temp(len(args))
+            return
+        if name == "__atomic_is_lock_free":
+            b.emit_many(load_immediate(0, 1))
+            context.release_temp(len(args))
+            return
+        if name == "__atomic_load_n":
+            b.emit(ldr(0, SP, ptr))
+            self.emit_load_type(target)
+            self.normalize_integer(target)
+            context.release_temp(len(args))
+            return
+        if name == "__atomic_exchange_n":
+            old = context.alloc_temp()
+            b.emit(ldr(0, SP, ptr))
+            self.emit_load_type(target)
+            b.emit(str_reg(0, SP, old))
+            b.emit(ldr(0, SP, ptr))
+            b.emit(ldr(1, SP, base + 8))
+            self.emit_store_type(target)
+            b.emit(ldr(0, SP, old))
+            self.normalize_integer(target)
+            context.release_temp()
+            context.release_temp(len(args))
+            return
+        if name == "__atomic_compare_exchange_n":
+            current = context.alloc_temp()
+            expected = context.alloc_temp()
+            b.emit(ldr(0, SP, ptr))
+            self.emit_load_type(target)
+            b.emit(str_reg(0, SP, current))
+            b.emit(ldr(0, SP, base + 8))
+            self.emit_load_type(target)
+            b.emit(str_reg(0, SP, expected))
+            b.emit(ldr(0, SP, current))
+            b.emit(ldr(1, SP, expected))
+            b.emit(cmp_reg(0, 1))
+            equal = b.new_label("atomic_equal")
+            end = b.new_label("atomic_compare_end")
+            b.branch("cond", equal, condition=0)
+            b.emit(ldr(0, SP, base + 8))
+            b.emit(ldr(1, SP, current))
+            self.emit_store_type(target)
+            b.emit_many(load_immediate(0, 0))
+            b.branch("b", end)
+            b.label(equal)
+            b.emit(ldr(0, SP, ptr))
+            b.emit(ldr(1, SP, base + 16))
+            self.emit_store_type(target)
+            b.emit_many(load_immediate(0, 1))
+            b.label(end)
+            context.release_temp(2)
+            context.release_temp(len(args))
+            return
+        if name in ATOMIC_VALUE_BUILTINS:
+            old = context.alloc_temp()
+            b.emit(ldr(0, SP, ptr))
+            self.emit_load_type(target)
+            b.emit(str_reg(0, SP, old))
+            b.emit(ldr(0, SP, old))
+            b.emit(ldr(1, SP, base + 8))
+            operation = name.replace("__atomic_", "", 1)
+            if operation.startswith("fetch_"):
+                operation = operation[6:]
+                returns_old = True
+            else:
+                returns_old = False
+                operation = operation.removesuffix("_fetch")
+            if operation == "add":
+                b.emit(add_reg(0, 0, 1))
+            elif operation == "sub":
+                b.emit(sub_reg(0, 0, 1))
+            elif operation == "or":
+                b.emit(or_reg(0, 0, 1))
+            elif operation == "xor":
+                b.emit(eor_reg(0, 0, 1))
+            elif operation == "and":
+                b.emit(and_reg(0, 0, 1))
+            elif operation == "nand":
+                b.emit(and_reg(0, 0, 1))
+                b.emit_many(load_immediate(2, -1))
+                b.emit(eor_reg(0, 0, 2))
+            else:
+                self.error(f"unsupported atomic operation '{name}'", expression)
+            b.emit(mov_reg(1, 0))
+            b.emit(ldr(0, SP, ptr))
+            self.emit_store_type(target)
+            if returns_old:
+                b.emit(ldr(0, SP, old))
+            else:
+                b.emit(mov_reg(0, 1))
+            self.normalize_integer(target)
+            context.release_temp()
+            context.release_temp(len(args))
+            return
+        self.error(f"unsupported atomic builtin '{name}'", expression)
+
     def emit_call(self, context: FunctionContext, expression: Expr) -> None:
+        from .checker import ATOMIC_INT_BUILTINS, ATOMIC_VALUE_BUILTINS, ATOMIC_VOID_BUILTINS
         callee = expression.children[0]
+        if callee.kind == "name" and callee.value in \
+                ATOMIC_VALUE_BUILTINS | ATOMIC_VOID_BUILTINS | ATOMIC_INT_BUILTINS:
+            self.emit_atomic_builtin(context, expression)
+            return
         callee_type = self.resolve_type(callee.extra.get("type"))
         direct = (
             callee.kind == "name" and
-            (callee.value in self.functions or callee.value in self.external_declarations) and
+            (callee.value in self.functions or callee.value in self.external_declarations or
+             callee.value in self.atomic_stub_names) and
             callee.value not in context.slots and callee.value not in context.static_symbols and
             callee.value not in self.global_symbols
         )
@@ -2858,7 +3011,7 @@ class ScalarCompiler:
             self.emit_address_offset(8, SP, context.aggregate_return_slot)
         if not direct:
             b.emit(blr(16))
-        elif local_function is not None:
+        elif local_function is not None or callee.value in self.atomic_stub_names:
             b.branch("bl", "func_" + callee.value)
         else:
             b.branch("bl_ext", "_" + callee.value)

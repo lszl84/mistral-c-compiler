@@ -106,6 +106,7 @@ class Preprocessor:
             "SIZEOF_TIME_T": "8", "SIZEOF_CURL_OFF_T": "8", "SIZEOF_FLOAT": "4",
             "SIZEOF_DOUBLE": "8", "SIZEOF_LONG_DOUBLE": "16",
             "__WCHAR_TYPE__": "int", "__WCHAR_MAX__": "2147483647", "__WCHAR_MIN__": "(-2147483647-1)",
+            "__SIZE_TYPE__": "unsigned long",
         }.items():
             self.macros[name] = self._object_macro(name, text)
         for name, text in {
@@ -148,6 +149,41 @@ class Preprocessor:
         self.define_directive("va_end(ap) __builtin_va_end(ap)", 1)
         self.define_directive("va_arg(ap, type) __builtin_va_arg(ap, type)", 1)
         self.define_directive("va_copy(dest, src) __builtin_va_copy(dest, src)", 1)
+        for name, value in {
+            "__ATOMIC_RELAXED": "0", "__ATOMIC_CONSUME": "1", "__ATOMIC_ACQUIRE": "2",
+            "__ATOMIC_RELEASE": "3", "__ATOMIC_ACQ_REL": "4", "__ATOMIC_SEQ_CST": "5",
+        }.items():
+            self.macros[name] = self._object_macro(name, value)
+        for directive in (
+            "atomic_init(object, desired) __atomic_store_n((object), (desired), __ATOMIC_RELAXED)",
+            "atomic_store_explicit(object, desired, order) __atomic_store_n((object), (desired), (order))",
+            "atomic_store(object, desired) __atomic_store_n((object), (desired), __ATOMIC_SEQ_CST)",
+            "atomic_load_explicit(object, order) __atomic_load_n((object), (order))",
+            "atomic_load(object) __atomic_load_n((object), __ATOMIC_SEQ_CST)",
+            "atomic_exchange_explicit(object, desired, order) __atomic_exchange_n((object), (desired), (order))",
+            "atomic_exchange(object, desired) __atomic_exchange_n((object), (desired), __ATOMIC_SEQ_CST)",
+            "atomic_compare_exchange_strong_explicit(object, expected, desired, success, failure) __atomic_compare_exchange_n((object), (expected), (desired), 0, (success), (failure))",
+            "atomic_compare_exchange_strong(object, expected, desired) __atomic_compare_exchange_n((object), (expected), (desired), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)",
+            "atomic_compare_exchange_weak_explicit(object, expected, desired, success, failure) __atomic_compare_exchange_n((object), (expected), (desired), 1, (success), (failure))",
+            "atomic_compare_exchange_weak(object, expected, desired) __atomic_compare_exchange_n((object), (expected), (desired), 1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)",
+            "atomic_fetch_add(object, operand) __atomic_fetch_add((object), (operand), __ATOMIC_SEQ_CST)",
+            "atomic_fetch_sub(object, operand) __atomic_fetch_sub((object), (operand), __ATOMIC_SEQ_CST)",
+            "atomic_fetch_or(object, operand) __atomic_fetch_or((object), (operand), __ATOMIC_SEQ_CST)",
+            "atomic_fetch_xor(object, operand) __atomic_fetch_xor((object), (operand), __ATOMIC_SEQ_CST)",
+            "atomic_fetch_and(object, operand) __atomic_fetch_and((object), (operand), __ATOMIC_SEQ_CST)",
+            "atomic_thread_fence(order) __atomic_thread_fence(order)",
+            "atomic_signal_fence(order) __atomic_signal_fence(order)",
+            "atomic_is_lock_free(OBJ) __atomic_is_lock_free(sizeof(*(OBJ)), (OBJ))",
+        ):
+            self.define_directive(directive, 1)
+        for name, replacement in {
+            "atomic_fetch_add_explicit": "__atomic_fetch_add",
+            "atomic_fetch_sub_explicit": "__atomic_fetch_sub",
+            "atomic_fetch_or_explicit": "__atomic_fetch_or",
+            "atomic_fetch_xor_explicit": "__atomic_fetch_xor",
+            "atomic_fetch_and_explicit": "__atomic_fetch_and",
+        }.items():
+            self.macros[name] = self._object_macro(name, replacement)
         self._set_assert_macro()
         self.define_directive("offsetof(type, member) __builtin_offsetof(type, member)", 1)
         self.define_directive("FD_ZERO(p) memset((p), 0, sizeof(*(p)))", 1)

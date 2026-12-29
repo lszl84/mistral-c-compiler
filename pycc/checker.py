@@ -17,6 +17,15 @@ ARITHMETIC_KINDS = INTEGER_KINDS | {"float", "double", "long_double",
                                       "float_complex", "double_complex", "long_double_complex",
                                       "float_imaginary", "double_imaginary", "long_double_imaginary"}
 
+ATOMIC_VALUE_BUILTINS = {
+    "__atomic_load_n", "__atomic_exchange_n", "__atomic_fetch_add", "__atomic_fetch_sub",
+    "__atomic_fetch_or", "__atomic_fetch_xor", "__atomic_fetch_and", "__atomic_fetch_nand",
+    "__atomic_add_fetch", "__atomic_sub_fetch", "__atomic_or_fetch", "__atomic_xor_fetch",
+    "__atomic_and_fetch", "__atomic_nand_fetch",
+}
+ATOMIC_VOID_BUILTINS = {"__atomic_store_n", "__atomic_thread_fence", "__atomic_signal_fence"}
+ATOMIC_INT_BUILTINS = {"__atomic_compare_exchange_n", "__atomic_is_lock_free"}
+
 
 def pointer_to(element: Type, qualifiers=()) -> Type:
     return Type("pointer", element=element, qualifiers=tuple(qualifiers))
@@ -357,6 +366,28 @@ class Checker:
         for name, (result, params, variadic) in signatures.items():
             self.scopes[0][name] = Symbol(name, function_type(result, params, variadic,
                                                                unspecified=params is None), "function")
+        self.typedefs[0]["memory_order"] = int_type
+        atomic_types = {
+            "atomic_bool": self.typedefs[0]["bool"], "atomic_char": Type("char", signed=True),
+            "atomic_schar": Type("char", signed=True), "atomic_uchar": Type("char", signed=False),
+            "atomic_short": Type("short", signed=True), "atomic_ushort": Type("short", signed=False),
+            "atomic_int": int_type, "atomic_uint": Type("int", signed=False),
+            "atomic_long": long_type, "atomic_ulong": ulong_type,
+            "atomic_llong": Type("long_long", signed=True),
+            "atomic_ullong": Type("long_long", signed=False), "atomic_size_t": ulong_type,
+        }
+        for name, base in atomic_types.items():
+            atomic = base.copy()
+            atomic.qualifiers = tuple(base.qualifiers + ("_Atomic",))
+            self.typedefs[0][name] = atomic
+        for name, value in {
+            "memory_order_relaxed": 0, "memory_order_consume": 1, "memory_order_acquire": 2,
+            "memory_order_release": 3, "memory_order_acq_rel": 4, "memory_order_seq_cst": 5,
+        }.items():
+            self.scopes[0][name] = Symbol(name, int_type, "enum_constant", value)
+        for name in ("atomic_thread_fence", "atomic_signal_fence",
+                     "__atomic_thread_fence", "__atomic_signal_fence"):
+            self.scopes[0][name] = Symbol(name, function_type(void, [int_type], False), "function")
         for name in ("__builtin_va_start", "__builtin_va_end", "__builtin_va_copy"):
             self.scopes[0][name] = Symbol(name, function_type(void, None, unspecified=True), "function")
         self.scopes[0]["__assert_fail"] = Symbol(
@@ -1279,6 +1310,20 @@ class Checker:
             return True
         return self.compatible(target, value)
 
+    def check_atomic_builtin(self, expression: Expr) -> Type:
+        name = expression.children[0].value
+        args = [self.check_expr(arg) for arg in expression.children[1:]]
+        if name in ATOMIC_VOID_BUILTINS:
+            result = Type("void")
+        elif name in ATOMIC_INT_BUILTINS:
+            result = Type("int", signed=True)
+        else:
+            pointer = args[0] if args else None
+            result = pointer.element if pointer is not None and pointer.kind == "pointer" else Type("int", signed=True)
+            result = self.unqualify_type(result)
+        expression.extra["type"] = result
+        return result
+
     def check_expr(self, expression: Expr) -> Type:
         kind = expression.kind
         result: Type | None = None
@@ -1446,6 +1491,9 @@ class Checker:
                 result = self.usual_arithmetic(yes, no) if self.is_scalar(yes) and self.is_scalar(no) else yes
         elif kind == "call":
             callee_node = expression.children[0]
+            if callee_node.kind == "name" and callee_node.value in \
+                    ATOMIC_VALUE_BUILTINS | ATOMIC_VOID_BUILTINS | ATOMIC_INT_BUILTINS:
+                return self.check_atomic_builtin(expression)
             external_callee = (
                 callee_node.kind == "name" and self.lookup(callee_node.value) is None and
                 self.program.includes and not callee_node.value.isupper()
