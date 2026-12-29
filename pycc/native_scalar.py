@@ -228,6 +228,7 @@ class FunctionContext:
         self.switch_labels: list[dict[int, str]] = []
         self.va_entry_slot: int | None = None
         self.va_stack_offset = 0
+        self.aggregate_return_slot: int | None = None
 
     def alloc_temp(self, count: int = 1) -> int:
         if self.temp_depth + count > 32:
@@ -471,7 +472,7 @@ class ScalarCompiler:
             add(param.name, param.type, param, aggregate=True)
             param_symbol = getattr(param, "symbol", None)
             param_key = id(param_symbol) if param_symbol is not None else id(param)
-            if self.resolve_type(param.type).kind in {"struct", "union"}:
+            if self.resolve_type(param.type).kind in {"struct", "union"} and self.type_size(param.type) > 16:
                 self.current_reference_params.add(param_key)
 
         def add_static(name: str | None, typ: Type | None, declaration: Declaration,
@@ -563,6 +564,19 @@ class ScalarCompiler:
         if child.value is None:
             return
         value = child.value
+        if value.kind == "unary" and value.value == "&" and value.children[0].kind == "name":
+            target_name = value.children[0].value
+            object_symbol = self.global_symbols.get(target_name)
+            if object_symbol is not None:
+                self.data_relocations.append(ObjectRelocation(base, object_symbol.name,
+                                                              "unsigned", "data"))
+                return
+            target_symbol = value.children[0].extra.get("symbol")
+            if (target_symbol is not None and target_symbol.kind == "function") or \
+                    target_name in self.functions or target_name in self.external_declarations:
+                self.data_relocations.append(ObjectRelocation(base, "_" + target_name,
+                                                              "unsigned", "data"))
+                return
         if value.kind == "name":
             symbol = value.extra.get("symbol")
             target_type = self.resolve_type(typ)
@@ -683,6 +697,8 @@ class ScalarCompiler:
                 continue
             typ = self.infer_array_size(typ, initializer)
             declarator.resolved_type = typ
+            if declarator.symbol is not None:
+                declarator.symbol.type = typ
             if not name:
                 continue
             if "extern" in declaration.spec.storage:
@@ -765,7 +781,17 @@ class ScalarCompiler:
         double_argument = 0
         stack_bytes = 0
         for param in function.params:
-            if self.is_double_type(param.type):
+            param_type = self.resolve_type(param.type)
+            if (param_type is not None and param_type.kind in {"struct", "union"} and
+                    self.type_size(param_type) in {8, 16}):
+                aggregate_size = self.type_size(param_type)
+                registers_needed = (aggregate_size + 7) // 8
+                if integer_argument + registers_needed <= 8:
+                    integer_argument += registers_needed
+                else:
+                    stack_bytes += self.align(aggregate_size, 8)
+                continue
+            if self.is_double_type(param_type):
                 if double_argument < 8:
                     double_argument += 1
                 else:
@@ -787,12 +813,17 @@ class ScalarCompiler:
             # Save the incoming SP for stack parameters and for va_start.
             va_entry_slot = self.align(local_bytes, 8)
             local_bytes = va_entry_slot + 8
+        # Small aggregate returns use a stable per-function memory slot so an
+        # address remains valid while the caller copies the returned value.
+        aggregate_return_slot = self.align(local_bytes, 8)
+        local_bytes = aggregate_return_slot + 16
         # Locals, temporary expression storage, saved LR, and alignment.
         frame_size = self.align(local_bytes + 32 * 8 + 16, 16)
         context = FunctionContext(self, function, slots, frame_size,
                                   types=local_types, local_bytes=local_bytes,
                                   static_symbols=static_symbols)
         context.va_entry_slot = va_entry_slot
+        context.aggregate_return_slot = aggregate_return_slot
         context.symbol_slots = self.current_symbol_slots
         context.symbol_types = self.current_symbol_types
         context.symbol_static = self.current_symbol_static
@@ -815,6 +846,24 @@ class ScalarCompiler:
             param_key = id(param_symbol) if param_symbol is not None else id(param)
             param_slot = (context.symbol_slots.get(param_key, slots[param.name])
                           if param.name else None)
+            if (param_type is not None and param_type.kind in {"struct", "union"} and
+                    self.type_size(param_type) in {8, 16}):
+                aggregate_size = self.type_size(param_type)
+                if aggregate_size not in {8, 16}:
+                    self.error("native backend currently supports only 8- and 16-byte aggregate parameters", param)
+                registers_needed = aggregate_size // 8
+                if integer_argument + registers_needed <= 8:
+                    for chunk in range(registers_needed):
+                        if param.name:
+                            self.builder.emit(str_reg(integer_argument, SP, param_slot + chunk * 8))
+                        integer_argument += 1
+                else:
+                    if param.name:
+                        for chunk in range(registers_needed):
+                            self.builder.emit(ldr(0, 9, stack_offset + chunk * 8))
+                            self.builder.emit(str_reg(0, SP, param_slot + chunk * 8))
+                    stack_offset += aggregate_size
+                continue
             if self.is_double_type(param_type):
                 if double_argument < 8:
                     if param.name:
@@ -841,6 +890,9 @@ class ScalarCompiler:
         # Falling off a non-void function is undefined C behavior; returning zero
         # is a deterministic backend choice for this subset.
         self.builder.emit_many(load_immediate(0, 0))
+        return_type = self.resolve_type(function.return_type)
+        if return_type is not None and return_type.kind in {"struct", "union"} and self.type_size(return_type) == 16:
+            self.builder.emit_many(load_immediate(1, 0))
         self.emit_epilogue(context)
 
     def emit_stack_sub(self, size: int) -> None:
@@ -878,13 +930,27 @@ class ScalarCompiler:
                     self.emit_statement(context, child)
             return
         if kind == "return":
-            if statement.children:
+            return_type = self.resolve_type(context.function.return_type)
+            if return_type is not None and return_type.kind in {"struct", "union"}:
+                aggregate_size = self.type_size(return_type)
+                if aggregate_size not in {8, 16}:
+                    self.error("native backend currently supports only 8- and 16-byte aggregate returns", statement)
+                if statement.children:
+                    self.emit_expr(context, statement.children[0])
+                    if aggregate_size == 16:
+                        b.emit(ldr(1, 0, 8))
+                    b.emit(ldr(0, 0))
+                else:
+                    b.emit_many(load_immediate(0, 0))
+                    if aggregate_size == 16:
+                        b.emit_many(load_immediate(1, 0))
+            elif statement.children:
                 self.emit_expr(context, statement.children[0])
-                if self.is_double_type(context.function.return_type):
+                if self.is_double_type(return_type):
                     self.emit_to_double(statement.children[0].extra.get("type"))
                     b.emit(fmov_d_from_x(0, 0))
                 else:
-                    self.emit_from_double(context.function.return_type,
+                    self.emit_from_double(return_type,
                                           statement.children[0].extra.get("type"))
             self.emit_epilogue(context)
             return
@@ -1167,7 +1233,13 @@ class ScalarCompiler:
                 destination = context.alloc_temp()
                 self.emit_address_offset(0, SP, slot)
                 self.builder.emit(str_reg(0, SP, destination))
-                if typ.kind == "array" and typ.element and typ.element.kind in {"char", "bool"} and initializer.value is not None and initializer.value.kind == "string":
+                if typ.kind in {"struct", "union"} and initializer.value is not None and not initializer.children:
+                    source = context.alloc_temp()
+                    self.emit_expr(context, initializer.value)
+                    self.builder.emit(str_reg(0, SP, source))
+                    self.emit_aggregate_copy(context, typ, destination, source)
+                    context.release_temp()
+                elif typ.kind == "array" and typ.element and typ.element.kind in {"char", "bool"} and initializer.value is not None and initializer.value.kind == "string":
                     self.emit_zero_memory(context, destination, self.type_size(typ))
                     child = Init(initializer.value)
                     self.emit_initializer_child(context, typ, child, destination, 0)
@@ -1879,10 +1951,10 @@ class ScalarCompiler:
             return
         target_type = self.resolve_type(target.extra.get("type") or context.types.get(target.value) or self.global_types.get(target.value))
         if target_type is not None and target_type.kind in {"struct", "union"}:
-            if value.kind not in {"name", "member", "subscript", "unary"}:
+            if value.kind not in {"name", "member", "subscript", "unary", "call", "conditional"}:
                 self.error("native backend currently copies aggregates from an lvalue only", expression)
             temporary = context.alloc_temp(2)
-            self.emit_lvalue_address(context, value)
+            self.emit_expr(context, value)
             b.emit(str_reg(0, SP, temporary + 8))
             self.emit_lvalue_address(context, target)
             b.emit(str_reg(0, SP, temporary))
@@ -2108,52 +2180,90 @@ class ScalarCompiler:
         named_count = len(expected_params or []) if variadic else len(args)
         if len(args) > 32:
             self.error("native backend currently supports at most 32 call arguments", expression)
-        temporary = context.alloc_temp(len(args) + (0 if direct else 1) or 1)
+        argument_offsets: list[int] = []
+        argument_sizes: list[int] = []
+        cursor = 0
+        for index, arg in enumerate(args):
+            expected_type = expected_params[index].type if expected_params is not None and index < len(expected_params) else arg.extra.get("type")
+            resolved_expected = self.resolve_type(expected_type)
+            aggregate = (resolved_expected is not None and resolved_expected.kind in {"struct", "union"} and
+                         self.type_size(resolved_expected) in {8, 16})
+            size = self.type_size(resolved_expected) if aggregate else 8
+            if aggregate and size not in {8, 16}:
+                self.error("native backend currently supports only 8- and 16-byte aggregate arguments", arg)
+            size = self.align(max(size, 8), 8)
+            argument_offsets.append(cursor)
+            argument_sizes.append(size)
+            cursor += size
+        temporary_count = cursor // 8 + (0 if direct else 1) or 1
+        temporary = context.alloc_temp(temporary_count)
         argument_base = temporary if direct else temporary + 8
         b = self.builder
         if not direct:
             self.emit_expr(context, callee)
             b.emit(str_reg(0, SP, temporary))
         for index, arg in enumerate(args):
-            self.emit_expr(context, arg)
             expected_type = expected_params[index].type if expected_params is not None and index < len(expected_params) else arg.extra.get("type")
-            if self.is_double_type(expected_type) and not self.is_double_type(arg.extra.get("type")):
-                b.emit(scvtf_d_from_x(0, 0))
-                b.emit(fmov_x_from_d(0, 0))
-            elif not self.is_double_type(expected_type) and self.is_double_type(arg.extra.get("type")):
-                b.emit(fmov_d_from_x(0, 0))
-                b.emit(fcvtzs_x_from_d(0, 0))
-            b.emit(str_reg(0, SP, argument_base + index * 8))
+            resolved_expected = self.resolve_type(expected_type)
+            aggregate = (resolved_expected is not None and resolved_expected.kind in {"struct", "union"} and
+                         self.type_size(resolved_expected) in {8, 16})
+            self.emit_expr(context, arg)
+            if aggregate:
+                # The expression produces an address for an aggregate value.
+                # Copy its raw eightbytes into this argument's temporary slots.
+                b.emit(str_reg(0, SP, argument_base + argument_offsets[index]))
+                b.emit(ldr(1, SP, argument_base + argument_offsets[index]))
+                for chunk in range(self.type_size(resolved_expected) // 8):
+                    b.emit(ldr(2, 1, chunk * 8))
+                    b.emit(str_reg(2, SP, argument_base + argument_offsets[index] + chunk * 8))
+            else:
+                if self.is_double_type(expected_type) and not self.is_double_type(arg.extra.get("type")):
+                    b.emit(scvtf_d_from_x(0, 0))
+                    b.emit(fmov_x_from_d(0, 0))
+                elif not self.is_double_type(expected_type) and self.is_double_type(arg.extra.get("type")):
+                    b.emit(fmov_d_from_x(0, 0))
+                    b.emit(fcvtzs_x_from_d(0, 0))
+                b.emit(str_reg(0, SP, argument_base + argument_offsets[index]))
         outgoing = 0
         if not direct:
             b.emit(ldr(16, SP, temporary))
         integer_argument = 0
         double_argument = 0
         stack_offset = 0
-        stack_arguments: list[tuple[int, int]] = []
+        stack_arguments: list[tuple[int, int, int]] = []
         for index, arg in enumerate(args):
             optional = variadic and index >= named_count
             expected_type = expected_params[index].type if expected_params is not None and index < len(expected_params) else arg.extra.get("type")
-            double = self.is_double_type(expected_type)
-            if not optional and double and double_argument < 8:
-                b.emit(ldr(15, SP, argument_base + index * 8))
+            resolved_expected = self.resolve_type(expected_type)
+            aggregate = (resolved_expected is not None and resolved_expected.kind in {"struct", "union"} and
+                         self.type_size(resolved_expected) in {8, 16})
+            double = self.is_double_type(expected_type) and not aggregate
+            if aggregate:
+                registers_needed = argument_sizes[index] // 8
+                if not optional and integer_argument + registers_needed <= 8:
+                    for chunk in range(registers_needed):
+                        b.emit(ldr(integer_argument, SP, argument_base + argument_offsets[index] + chunk * 8))
+                        integer_argument += 1
+                else:
+                    stack_arguments.append((index, stack_offset, argument_sizes[index]))
+                    stack_offset += argument_sizes[index]
+            elif not optional and double and double_argument < 8:
+                b.emit(ldr(15, SP, argument_base + argument_offsets[index]))
                 b.emit(fmov_d_from_x(double_argument, 15))
                 double_argument += 1
             elif not optional and not double and integer_argument < 8:
-                b.emit(ldr(integer_argument, SP, argument_base + index * 8))
+                b.emit(ldr(integer_argument, SP, argument_base + argument_offsets[index]))
                 integer_argument += 1
             else:
-                # Optional variadic arguments always use the Darwin stack
-                # convention.  Other arguments use it after their register
-                # class is exhausted.
-                stack_arguments.append((index, stack_offset))
+                stack_arguments.append((index, stack_offset, 8))
                 stack_offset += 8
         outgoing = self.align(stack_offset, 16)
         if outgoing:
             self.emit_stack_sub(outgoing)
-            for index, offset in stack_arguments:
-                b.emit(ldr(15, SP, outgoing + argument_base + index * 8))
-                b.emit(str_reg(15, SP, offset))
+            for index, offset, size in stack_arguments:
+                for chunk in range(size // 8):
+                    b.emit(ldr(15, SP, outgoing + argument_base + argument_offsets[index] + chunk * 8))
+                    b.emit(str_reg(15, SP, offset + chunk * 8))
         if not direct:
             b.emit(blr(16))
         elif local_function is not None:
@@ -2162,7 +2272,16 @@ class ScalarCompiler:
             b.branch("bl_ext", "_" + callee.value)
         if outgoing:
             self.emit_stack_add(outgoing)
-        context.release_temp(len(args) + (0 if direct else 1) or 1)
+        aggregate_return = self.resolve_type(return_type)
+        if aggregate_return is not None and aggregate_return.kind in {"struct", "union"}:
+            aggregate_size = self.type_size(aggregate_return)
+            if aggregate_size not in {8, 16}:
+                self.error("native backend currently supports only 8- and 16-byte aggregate returns", expression)
+            b.emit(str_reg(0, SP, context.aggregate_return_slot))
+            if aggregate_size == 16:
+                b.emit(str_reg(1, SP, context.aggregate_return_slot + 8))
+            self.emit_address_offset(0, SP, context.aggregate_return_slot)
+        context.release_temp(temporary_count)
         if self.is_double_type(return_type):
             b.emit(fmov_x_from_d(0, 0))
 

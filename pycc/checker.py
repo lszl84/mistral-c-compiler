@@ -258,11 +258,14 @@ class Checker:
             "memset": (void_ptr, [void_ptr, int_type, ulong_type], False),
             "memcmp": (int_type, [void_ptr, void_ptr, ulong_type], False),
             "fopen": (void_ptr, [char_ptr, char_ptr], False), "fclose": (int_type, [void_ptr], False),
+            "freopen": (void_ptr, [char_ptr, char_ptr, void_ptr], False),
+            "getc": (int_type, [void_ptr], False),
             "fileno": (int_type, [void_ptr], False), "fdopen": (void_ptr, [int_type, char_ptr], False),
             "open": (int_type, [char_ptr, int_type], True), "close": (int_type, [int_type], False),
             "read": (long_type, [int_type, void_ptr, ulong_type], False),
             "write": (long_type, [int_type, void_ptr, ulong_type], False),
             "lseek": (long_type, [int_type, long_type, int_type], False),
+            "ftruncate": (int_type, [int_type, long_type], False),
             "__error": (pointer_to(int_type), [], False),
             "fread": (ulong_type, [void_ptr, ulong_type, ulong_type, void_ptr], False),
             "fwrite": (ulong_type, [void_ptr, ulong_type, ulong_type, void_ptr], False),
@@ -290,7 +293,8 @@ class Checker:
             "sigaction": (int_type, [int_type, pointer_to(sigaction_type), pointer_to(sigaction_type)], False),
             "signal": (void_ptr, [int_type, void_ptr], False),
             "clock": (long_type, [], False), "difftime": (double_type, [long_type, long_type], False),
-            "qsort": (void, None, True), "bsearch": (void_ptr, None, True),
+            "qsort": (void, [void_ptr, ulong_type, ulong_type, pointer_to(function_type(int_type, [void_ptr, void_ptr], False))], False),
+            "bsearch": (void_ptr, [void_ptr, void_ptr, ulong_type, ulong_type, pointer_to(function_type(int_type, [void_ptr, void_ptr], False))], False),
             "rand": (int_type, [], False), "srand": (void, [Type("int", signed=False)], False),
             "abs": (int_type, [int_type], False), "labs": (long_type, [long_type], False),
             "tolower": (int_type, [int_type], False), "toupper": (int_type, [int_type], False),
@@ -308,6 +312,7 @@ class Checker:
             "gettimeofday": (int_type, [pointer_to(self.typedefs[0]["timeval"]), void_ptr], False),
             "gethostname": (int_type, [char_ptr, ulong_type], False),
             "strcspn": (ulong_type, [char_ptr, char_ptr], False),
+            "strspn": (ulong_type, [char_ptr, char_ptr], False),
             "strpbrk": (char_ptr, [char_ptr, char_ptr], False),
             "htonl": (Type("int", signed=False), [Type("int", signed=False)], False),
             "ntohl": (Type("int", signed=False), [Type("int", signed=False)], False),
@@ -336,6 +341,8 @@ class Checker:
             "select": (int_type, [int_type, pointer_to(self.tags[0]["fd_set"]), pointer_to(self.tags[0]["fd_set"]), pointer_to(self.tags[0]["fd_set"]), pointer_to(self.typedefs[0]["timeval"])], False),
             "strftime": (ulong_type, [char_ptr, ulong_type, char_ptr, pointer_to(self.typedefs[0]["tm"])], False),
             "unlink": (int_type, [char_ptr], False),
+            "mkdir": (int_type, [char_ptr, self.typedefs[0]["mode_t"]], False),
+            "isatty": (int_type, [int_type], False),
             "socketpair": (int_type, [int_type, int_type, int_type, pointer_to(int_type)], False),
             "poll": (int_type, [pointer_to(self.tags[0]["pollfd"]), ulong_type, int_type], False),
         })
@@ -598,6 +605,31 @@ class Checker:
             self.declare(Symbol(name, base, "enum_constant", current), node)
             current += 1
 
+    def array_initializer_length(self, initializer: Init) -> int | None:
+        def string_length(token: str) -> int | None:
+            import ast
+            quote = token.find('"')
+            if quote >= 0:
+                token = token[quote:]
+            try:
+                value = ast.literal_eval(token)
+                if isinstance(value, bytes):
+                    return len(value) + 1
+                if isinstance(value, str):
+                    return len(value.encode()) + 1
+            except (ValueError, SyntaxError):
+                pass
+            return None
+
+        if initializer.value is not None and initializer.value.kind == "string":
+            return string_length(initializer.value.value)
+        if len(initializer.children) == 1 and initializer.children[0].value is not None and \
+                initializer.children[0].value.kind == "string":
+            return string_length(initializer.children[0].value.value)
+        if initializer.children:
+            return len(initializer.children)
+        return None
+
     def check_declaration(self, declaration: Declaration, global_scope: bool = False) -> None:
         base = self.resolve_type(declaration.spec.base)
         enum_definition = declaration.spec.base.kind == "enum" and declaration.spec.base.values is not None
@@ -617,6 +649,10 @@ class Checker:
             typ = self.resolve_type(declarator.resolved_type)
             if typ is None:
                 typ = self.resolve_type(base)
+            if typ.kind == "array" and typ.length is None and initializer is not None:
+                inferred_length = self.array_initializer_length(initializer)
+                if inferred_length is not None:
+                    typ.length = Expr("constant", str(inferred_length))
             declarator.resolved_type = typ
             if "typedef" in declaration.spec.storage:
                 if not name:

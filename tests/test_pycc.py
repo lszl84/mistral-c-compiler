@@ -72,6 +72,9 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_sizeof_array_layout(self):
         self.compile_and_run("native_sizeof.c", 0)
 
+    def test_small_aggregate_abi(self):
+        self.compile_and_run("native_aggregate_abi.c", 0)
+
     def test_data_only_object(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "data.c"
