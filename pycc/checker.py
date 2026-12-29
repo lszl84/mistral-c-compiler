@@ -8,6 +8,7 @@ from typing import Any
 from .ast import (Declaration, Expr, Field, FunctionDef, Init, Param, Program,
                   Stmt, Type)
 from .errors import CompileError, SourceLocation
+from .initializer import InitializerFlattener
 from .parser import decl_name
 
 
@@ -673,7 +674,8 @@ class Checker:
             typ = self.resolve_type(declarator.resolved_type)
             if typ is None:
                 typ = self.resolve_type(base)
-            if typ.kind == "array" and typ.length is None and initializer is not None:
+            if typ.kind == "array" and typ.length is None and initializer is not None and \
+                    not self.initializer_needs_cursor(initializer, typ):
                 if typ.element is not None and typ.element.kind in {"struct", "union", "array"} and \
                         any(child.value is not None and not child.children for child in initializer.children):
                     normalized = self.normalize_initializer(initializer, typ)
@@ -701,6 +703,15 @@ class Checker:
             declarator.symbol = self.lookup(name) or symbol
             if initializer is not None and kind != "function":
                 self.check_initializer(initializer, typ)
+                if initializer.extra.get("flat_initializer") is not None:
+                    resolved = self.resolve_type(typ)
+                    existing_type = declarator.symbol.type if declarator.symbol is not None else None
+                    if existing_type is not None and existing_type.kind == "array" and existing_type.length is not None:
+                        resolved = existing_type
+                    if resolved is not None:
+                        declarator.resolved_type = resolved
+                        if declarator.symbol is not None:
+                            declarator.symbol.type = resolved
 
     def check_function(self, function: FunctionDef) -> None:
         function_type = self.resolve_type(function.declarator.resolved_type)
@@ -998,8 +1009,91 @@ class Checker:
             return self.is_integer(typ.element)
         return typ.element.kind in {"char", "bool"}
 
+    def make_initializer_flattener(self) -> InitializerFlattener:
+        return InitializerFlattener(self.resolve_type, self.constant_integer,
+                                    value_type=self.check_expr,
+                                    compatible=self.assignment_compatible,
+                                    error=self.error)
+
+    def initializer_needs_cursor(self, initializer: Init, typ: Type | None) -> bool:
+        if initializer.designators:
+            return True
+        typ = self.resolve_type(typ)
+        if typ is not None and typ.kind == "array" and typ.element is not None and \
+                typ.element.kind in {"struct", "union", "array"}:
+            if any(child.value is not None and not child.children for child in initializer.children):
+                return True
+            element = typ.element
+            for child in initializer.children:
+                if self.initializer_needs_cursor(child, element):
+                    return True
+        elif typ is not None and typ.kind in {"struct", "union"}:
+            fields = typ.fields or []
+            for index, child in enumerate(initializer.children):
+                field = fields[index] if index < len(fields) else None
+                if child.designators or (field is not None and self.initializer_needs_cursor(child, field.type)):
+                    return True
+        return False
+
+    def apply_initializer_lengths(self, typ: Type, path, length: int) -> None:
+        if not path:
+            if typ.kind == "array" and typ.length is None:
+                typ.length = Expr("constant", str(length))
+            return
+        (kind, value), rest = path[0], path[1:]
+        if kind == "index" and typ.kind == "array":
+            self.apply_initializer_lengths(typ.element, rest, length)
+        elif kind == "field" and typ.kind in {"struct", "union"} and typ.fields and value < len(typ.fields):
+            field_type = typ.fields[value].type
+            if not rest and value == len(typ.fields) - 1 and field_type.kind == "array" and field_type.length is None:
+                return
+            self.apply_initializer_lengths(field_type, rest, length)
+
+    def prepare_initializer(self, initializer: Init, typ: Type | None) -> dict[str, Any] | None:
+        existing = initializer.extra.get("flat_initializer")
+        if existing is not None:
+            return existing
+        original_typ = typ
+        typ = self.resolve_type(typ)
+        if typ is None or typ.kind not in {"struct", "union", "array"}:
+            return None
+        string_expression = initializer.value
+        if string_expression is None and len(initializer.children) == 1:
+            string_expression = initializer.children[0].value
+        if string_expression is not None and self.is_string_array(typ, string_expression):
+            return None
+        flattener = self.make_initializer_flattener()
+        plan = flattener.flatten(typ, initializer)
+        initializer.extra["flat_initializer"] = plan
+        for path, length in plan["requirements"].items():
+            self.apply_initializer_lengths(original_typ, path, length)
+        if original_typ is not None and original_typ.kind == "array" and original_typ.length is None:
+            inferred = self.array_initializer_length(initializer)
+            if inferred is not None:
+                original_typ.length = Expr("constant", str(inferred))
+        return plan
+
+    def check_flat_initializer(self, initializer: Init, typ: Type, plan: dict[str, Any]) -> None:
+        flattener = self.make_initializer_flattener()
+        for path, child in plan["ops"]:
+            target = flattener.type_at_path(typ, path)
+            if child.value is not None:
+                value_type = self.check_expr(child.value)
+                if self.is_string_array(target, child.value):
+                    continue
+                if not self.assignment_compatible(target, value_type):
+                    self.error(f"cannot initialize {target} with {value_type}", child.value)
+            elif child.children:
+                self.error("invalid aggregate initializer leaf", child)
+
     def check_initializer(self, initializer: Init, typ: Type | None) -> None:
         typ = self.resolve_type(typ)
+        if typ is not None and typ.kind in {"struct", "union", "array"} and \
+                (initializer.children or initializer.designators):
+            plan = self.prepare_initializer(initializer, typ)
+            if plan is not None:
+                self.check_flat_initializer(initializer, typ, plan)
+                return
         if initializer.designators and typ is not None and typ.kind in {"struct", "union", "array"}:
             self.check_designated_initializer(typ, initializer.designators, initializer)
             return

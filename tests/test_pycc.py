@@ -93,6 +93,9 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_brace_elision(self):
         self.compile_and_run("native_brace_elision.c", 0)
 
+    def test_chained_designators(self):
+        self.compile_and_run("native_designators.c", 0)
+
     def test_extern_array_redeclaration(self):
         self.compile_and_run("native_extern_array.c", 0)
 

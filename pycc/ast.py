@@ -109,6 +109,7 @@ class Init:
     children: list["Init"] = field(default_factory=list)
     line: int = 1
     column: int = 1
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

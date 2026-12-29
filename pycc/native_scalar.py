@@ -611,7 +611,58 @@ class ScalarCompiler:
             return self.is_integer_type(typ.element)
         return typ.element.kind in {"char", "bool"}
 
+    def initializer_path(self, typ: Type, path) -> tuple[int, Type, tuple | None]:
+        typ = self.resolve_type(typ)
+        offset = 0
+        bitfield = None
+        for component_index, (kind, value) in enumerate(path):
+            typ = self.resolve_type(typ)
+            if typ is None:
+                self.error("invalid native initializer path")
+            if kind == "index":
+                if typ.kind != "array":
+                    self.error("array designator requires an array type")
+                element = self.resolve_type(typ.element)
+                offset += value * self.type_size(element)
+                typ = element
+                continue
+            if typ.kind not in {"struct", "union"} or not typ.fields or value >= len(typ.fields):
+                self.error("invalid field in native initializer path")
+            entries = self.struct_layout(typ)[0]
+            field, field_offset, bit_offset, width = entries[value]
+            offset += field_offset
+            typ = self.resolve_type(field.type)
+            if width is not None:
+                if component_index != len(path) - 1:
+                    self.error("bitfield cannot contain a nested initializer")
+                bitfield = (offset, bit_offset or 0, width, typ)
+        return offset, self.resolve_type(typ), bitfield
+
+    def initialize_data_flat(self, typ: Type, init: Init, base: int, plan) -> None:
+        for path, original in plan["ops"]:
+            offset, target, bitfield = self.initializer_path(typ, path)
+            child = Init(value=original.value, children=original.children,
+                         line=original.line, column=original.column)
+            if bitfield is not None:
+                unit_offset, bit_offset, width, field_type = bitfield
+                value_node = child.value
+                if value_node is None and child.children:
+                    value_node = child.children[0].value
+                value = self.native_integer(value_node) if value_node is not None else None
+                if value is None and value_node is not None:
+                    floating = self.native_float(value_node)
+                    value = int(floating) if floating is not None else None
+                if value is not None:
+                    self.write_data_bitfield(base + unit_offset, bit_offset, width,
+                                             self.type_size(field_type), value)
+            elif child.value is not None or child.children:
+                self.initialize_data_child(target, child, base + offset)
+
     def initialize_data_child(self, typ: Type, child, base: int) -> None:
+        plan = getattr(child, "extra", {}).get("flat_initializer")
+        if plan is not None:
+            self.initialize_data_flat(typ, child, base, plan)
+            return
         typ = self.resolve_type(typ)
         if child.children:
             if typ.kind in {"struct", "union", "array"}:
@@ -1246,11 +1297,52 @@ class ScalarCompiler:
         for offset in range(size):
             b.emit(0x39000000 | (offset << 10) | 31)  # strb wzr, [x0, #offset]
 
+    def emit_flat_initializer(self, context: FunctionContext, typ: Type, init: Init,
+                              base_temp: int, plan) -> None:
+        b = self.builder
+        for path, original in plan["ops"]:
+            offset, target, bitfield = self.initializer_path(typ, path)
+            child = Init(value=original.value, children=original.children,
+                         line=original.line, column=original.column)
+            if bitfield is not None:
+                value_node = child.value
+                if value_node is None and child.children:
+                    value_node = child.children[0].value
+                if value_node is None:
+                    continue
+                destination = context.alloc_temp()
+                b.emit(ldr(0, SP, base_temp))
+                if offset:
+                    self.emit_address_offset(0, 0, offset)
+                b.emit(str_reg(0, SP, destination))
+                self.emit_bitfield_store(context, None, value_node, bitfield,
+                                         address_temp=destination)
+                context.release_temp()
+            elif target is not None and target.kind in {"struct", "union", "array"} and \
+                    child.value is not None and not self.is_string_array(target, child.value):
+                destination = context.alloc_temp()
+                source = context.alloc_temp()
+                b.emit(ldr(0, SP, base_temp))
+                if offset:
+                    self.emit_address_offset(0, 0, offset)
+                b.emit(str_reg(0, SP, destination))
+                self.emit_expr(context, child.value)
+                b.emit(str_reg(0, SP, source))
+                self.emit_aggregate_copy(context, target, destination, source)
+                context.release_temp(source)
+                context.release_temp(destination)
+            elif child.value is not None or child.children:
+                self.emit_initializer_child(context, target, child, base_temp, offset)
+
     def emit_aggregate_initializer(self, context: FunctionContext, typ: Type,
                                    init, base_temp: int) -> None:
         typ = self.resolve_type(typ)
         b = self.builder
         self.emit_zero_memory(context, base_temp, self.type_size(typ))
+        plan = getattr(init, "extra", {}).get("flat_initializer")
+        if plan is not None:
+            self.emit_flat_initializer(context, typ, init, base_temp, plan)
+            return
         if typ.kind == "array":
             element_type = typ.element
             if len(init.children) == 1 and self.is_string_array(typ, init.children[0]):
