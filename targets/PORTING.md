@@ -56,7 +56,7 @@ targets/build_cjson.sh
 build/cjson/cjson_test
 ```
 
-The complete test suite passes with 27 tests, including automated cJSON and
+The complete test suite passes with 32 tests, including automated cJSON and
 native semantics compile/link/run regression tests.
 
 ## zlib — built and tested successfully
@@ -75,5 +75,12 @@ library sources and `pngtest.c` with pycc, links them with `ld`, and runs
 `pngtest` against the bundled PNG.  It finishes with `libpng passes test` and
 status 0.
 
-curl has not been completed as a native port.  Its frontend progress does not
-imply a working native build.
+## Reduced libcurl smoke build
+
+Source: external `../curl` checkout, downloaded separately and not tracked by
+this repository.  `targets/build_curl.sh` installs the tracked reduced
+arm64-macOS configuration, compiles all 194 C sources under `lib` with pycc,
+and links them with `targets/curl_smoke.c`.  The smoke program initializes
+libcurl, creates and cleans up an easy handle, prints `curl_version()`, and
+returns status 0.  This is not a complete curl CLI, TLS, IPv6, or threaded
+resolver port.

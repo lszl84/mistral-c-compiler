@@ -49,7 +49,11 @@ def c_division(left: int, right: int) -> int:
 
 
 class Optimizer:
+    def __init__(self):
+        self._seen_types: set[int] = set()
+
     def optimize(self, program: Program) -> Program:
+        self._seen_types = set()
         for external in program.externals:
             if isinstance(external, FunctionDef):
                 self.statement(external.body)
@@ -61,8 +65,9 @@ class Optimizer:
         return program
 
     def type(self, typ: Type | None) -> None:
-        if typ is None:
+        if typ is None or id(typ) in self._seen_types:
             return
+        self._seen_types.add(id(typ))
         if typ.length is not None:
             typ.length = self.expression(typ.length)
         if typ.element is not None:

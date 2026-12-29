@@ -46,6 +46,9 @@ class Checker:
         self.tags: list[dict[str, Type]] = [{}]
         self.function_stack: list[Type] = []
         self._resolving_types: set = set()
+        self._resolved_types: dict[tuple, tuple[Type, Type | None]] = {}
+        self._definition_tags: set[tuple] = set()
+        self._registered_enums: set[tuple] = set()
         self.loop_depth = 0
         self.switch_depth = 0
         self._install_builtins()
@@ -88,17 +91,39 @@ class Checker:
             Field("tm_zone", pointer_to(Type("char"))),
         ])
         self.typedefs[0]["tm"] = Type("struct", name="tm", fields=tm_fields, definition=True)
+        self.typedefs[0]["timeval"] = Type("struct", name="timeval", fields=[
+            Field("tv_sec", Type("long", signed=True)),
+            Field("tv_usec", Type("int", signed=True)),
+        ], definition=True)
+        sigset_type = Type("int", signed=False)
+        self.typedefs[0]["sigset_t"] = sigset_type
+        sigaction_type = Type("struct", name="sigaction", fields=[
+            Field("sa_handler", pointer_to(Type("void"))),
+            Field("sa_mask", sigset_type),
+            Field("sa_flags", Type("int", signed=True)),
+        ], definition=True)
+        self.tags[0]["sigaction"] = sigaction_type
+
         for name in ("va_list", "__builtin_va_list"):
             self.typedefs[0][name] = pointer_to(Type("void"))
         self.typedefs[0]["jmp_buf"] = Type("array", element=Type("int", signed=True),
                                            length=Expr("constant", "48"))
         self.typedefs[0]["sigjmp_buf"] = Type("array", element=Type("int", signed=True),
                                               length=Expr("constant", "49"))
-        for name in ("time_t", "clock_t", "off_t", "pid_t", "mode_t", "dev_t",
-                     "ino_t", "nlink_t", "uid_t", "gid_t", "socklen_t", "sa_family_t",
+        for name in ("time_t", "clock_t", "off_t", "ino_t",
                      "pthread_t", "pthread_mutex_t", "pthread_mutexattr_t", "pthread_cond_t",
                      "pthread_condattr_t", "pthread_rwlock_t", "pthread_key_t", "pthread_once_t"):
             self.typedefs[0][name] = Type("long", signed=True)
+        self.typedefs[0].update({
+            "pid_t": Type("int", signed=True),
+            "mode_t": Type("short", signed=False),
+            "dev_t": Type("int", signed=True),
+            "nlink_t": Type("short", signed=False),
+            "uid_t": Type("int", signed=False),
+            "gid_t": Type("int", signed=False),
+            "socklen_t": Type("int", signed=False),
+            "sa_family_t": Type("char", signed=False),
+        })
         for name in ("int_least8_t", "int_fast8_t"):
             self.typedefs[0][name] = Type("char", signed=True)
         for name in ("uint_least8_t", "uint_fast8_t"):
@@ -108,6 +133,87 @@ class Checker:
         for name in ("uint_least16_t", "uint_fast16_t", "uint_least32_t", "uint_fast32_t", "uint_least64_t", "uint_fast64_t"):
             self.typedefs[0][name] = Type("long", signed=False)
 
+        def install_struct(name: str, fields: list[Field]) -> Type:
+            typ = Type("struct", name=name, fields=fields, definition=True)
+            self.typedefs[0][name] = typ
+            self.tags[0][name] = typ
+            return typ
+
+        self.tags[0]["timeval"] = self.typedefs[0]["timeval"]
+        self.tags[0]["tm"] = self.typedefs[0]["tm"]
+        timespec_type = install_struct("timespec", [
+            Field("tv_sec", Type("long", signed=True)),
+            Field("tv_nsec", Type("long", signed=True)),
+        ])
+        install_struct("stat", [
+            Field("st_dev", self.typedefs[0]["dev_t"]),
+            Field("st_mode", self.typedefs[0]["mode_t"]),
+            Field("st_nlink", self.typedefs[0]["nlink_t"]),
+            Field("st_ino", Type("long", signed=False)),
+            Field("st_uid", self.typedefs[0]["uid_t"]),
+            Field("st_gid", self.typedefs[0]["gid_t"]),
+            Field("st_rdev", self.typedefs[0]["dev_t"]),
+            Field("st_atimespec", timespec_type),
+            Field("st_mtimespec", timespec_type),
+            Field("st_ctimespec", timespec_type),
+            Field("st_birthtimespec", timespec_type),
+            Field("st_size", self.typedefs[0]["off_t"]),
+            Field("st_blocks", Type("long", signed=True)),
+            Field("st_blksize", Type("int", signed=True)),
+            Field("st_flags", Type("int", signed=False)),
+            Field("st_gen", Type("int", signed=False)),
+            Field("st_lspare", Type("int", signed=True)),
+            Field("st_qspare", Type("array", element=Type("long", signed=True),
+                                      length=Expr("constant", "2"))),
+        ])
+        sockaddr_type = install_struct("sockaddr", [
+            Field("sa_len", Type("char", signed=False)),
+            Field("sa_family", self.typedefs[0]["sa_family_t"]),
+            Field("sa_data", Type("array", element=Type("char"),
+                                   length=Expr("constant", "14"))),
+        ])
+        in_addr_type = install_struct("in_addr", [
+            Field("s_addr", Type("int", signed=False)),
+        ])
+        self.typedefs[0]["in_addr_t"] = Type("int", signed=False)
+        self.typedefs[0]["in_port_t"] = Type("short", signed=False)
+        install_struct("sockaddr_in", [
+            Field("sin_len", Type("char", signed=False)),
+            Field("sin_family", self.typedefs[0]["sa_family_t"]),
+            Field("sin_port", self.typedefs[0]["in_port_t"]),
+            Field("sin_addr", in_addr_type),
+            Field("sin_zero", Type("array", element=Type("char"),
+                                    length=Expr("constant", "8"))),
+        ])
+        install_struct("hostent", [
+            Field("h_name", pointer_to(Type("char"))),
+            Field("h_aliases", pointer_to(pointer_to(Type("char")))),
+            Field("h_addrtype", Type("int", signed=True)),
+            Field("h_length", Type("int", signed=True)),
+            Field("h_addr_list", pointer_to(pointer_to(Type("char")))),
+        ])
+        install_struct("fd_set", [
+            Field("fds_bits", Type("array", element=Type("int", signed=True),
+                                    length=Expr("constant", "32"))),
+        ])
+        install_struct("pollfd", [
+            Field("fd", Type("int", signed=True)),
+            Field("events", Type("short", signed=True)),
+            Field("revents", Type("short", signed=True)),
+        ])
+        addrinfo_type = Type("struct", name="addrinfo", fields=None, definition=True)
+        self.typedefs[0]["addrinfo"] = addrinfo_type
+        self.tags[0]["addrinfo"] = addrinfo_type
+        addrinfo_type.fields = [
+            Field("ai_flags", Type("int", signed=True)),
+            Field("ai_family", Type("int", signed=True)),
+            Field("ai_socktype", Type("int", signed=True)),
+            Field("ai_protocol", Type("int", signed=True)),
+            Field("ai_addrlen", self.typedefs[0]["socklen_t"]),
+            Field("ai_addr", pointer_to(sockaddr_type)),
+            Field("ai_canonname", pointer_to(Type("char"))),
+            Field("ai_next", pointer_to(addrinfo_type)),
+        ]
         void = Type("void")
         char_ptr = pointer_to(Type("char"))
         void_ptr = pointer_to(void)
@@ -180,6 +286,9 @@ class Checker:
             "longjmp": (void, [void_ptr, int_type], False),
             "sigsetjmp": (int_type, [void_ptr, int_type], False),
             "siglongjmp": (void, [void_ptr, int_type], False),
+            "sigemptyset": (int_type, [pointer_to(sigset_type)], False),
+            "sigaction": (int_type, [int_type, pointer_to(sigaction_type), pointer_to(sigaction_type)], False),
+            "signal": (void_ptr, [int_type, void_ptr], False),
             "clock": (long_type, [], False), "difftime": (double_type, [long_type, long_type], False),
             "qsort": (void, None, True), "bsearch": (void_ptr, None, True),
             "rand": (int_type, [], False), "srand": (void, [Type("int", signed=False)], False),
@@ -195,6 +304,41 @@ class Checker:
             "pthread_mutex_init": (int_type, None, True), "pthread_mutex_destroy": (int_type, None, True),
             "pthread_mutex_lock": (int_type, None, True), "pthread_mutex_unlock": (int_type, None, True),
         }
+        signatures.update({
+            "gettimeofday": (int_type, [pointer_to(self.typedefs[0]["timeval"]), void_ptr], False),
+            "gethostname": (int_type, [char_ptr, ulong_type], False),
+            "strcspn": (ulong_type, [char_ptr, char_ptr], False),
+            "strpbrk": (char_ptr, [char_ptr, char_ptr], False),
+            "htonl": (Type("int", signed=False), [Type("int", signed=False)], False),
+            "ntohl": (Type("int", signed=False), [Type("int", signed=False)], False),
+            "htons": (Type("short", signed=False), [Type("short", signed=False)], False),
+            "ntohs": (Type("short", signed=False), [Type("short", signed=False)], False),
+            "ioctl": (int_type, [int_type, ulong_type], True),
+            "gethostbyname": (pointer_to(self.tags[0]["hostent"]), [char_ptr], False),
+            "gethostbyaddr": (pointer_to(self.tags[0]["hostent"]), [void_ptr, self.typedefs[0]["socklen_t"], int_type], False),
+            "accept": (int_type, [int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
+            "bind": (int_type, [int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
+            "connect": (int_type, [int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
+            "listen": (int_type, [int_type, int_type], False),
+            "fcntl": (int_type, [int_type, int_type], True),
+            "fstat": (int_type, [int_type, pointer_to(self.tags[0]["stat"])], False),
+            "stat": (int_type, [char_ptr, pointer_to(self.tags[0]["stat"])], False),
+            "lstat": (int_type, [char_ptr, pointer_to(self.tags[0]["stat"])], False),
+            "getpeername": (int_type, [int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
+            "getsockname": (int_type, [int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
+            "recv": (long_type, [int_type, void_ptr, ulong_type, int_type], False),
+            "send": (long_type, [int_type, void_ptr, ulong_type, int_type], False),
+            "recvfrom": (long_type, [int_type, void_ptr, ulong_type, int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
+            "sendto": (long_type, [int_type, void_ptr, ulong_type, int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
+            "setsockopt": (int_type, [int_type, int_type, int_type, void_ptr, self.typedefs[0]["socklen_t"]], False),
+            "getsockopt": (int_type, [int_type, int_type, int_type, void_ptr, self.typedefs[0]["socklen_t"]], False),
+            "socket": (int_type, [int_type, int_type, int_type], False),
+            "select": (int_type, [int_type, pointer_to(self.tags[0]["fd_set"]), pointer_to(self.tags[0]["fd_set"]), pointer_to(self.tags[0]["fd_set"]), pointer_to(self.typedefs[0]["timeval"])], False),
+            "strftime": (ulong_type, [char_ptr, ulong_type, char_ptr, pointer_to(self.typedefs[0]["tm"])], False),
+            "unlink": (int_type, [char_ptr], False),
+            "socketpair": (int_type, [int_type, int_type, int_type, pointer_to(int_type)], False),
+            "poll": (int_type, [pointer_to(self.tags[0]["pollfd"]), ulong_type, int_type], False),
+        })
         for name, (result, params, variadic) in signatures.items():
             self.scopes[0][name] = Symbol(name, function_type(result, params, variadic,
                                                                unspecified=params is None), "function")
@@ -248,9 +392,21 @@ class Checker:
             key = ("id", id(typ))
         if key in self._resolving_types:
             return typ
+        cached = self._resolved_types.get(key)
+        is_definition = ((typ.kind in {"struct", "union"} and typ.fields is not None) or
+                         (typ.kind == "enum" and typ.values is not None))
+        new_definition = (is_definition and key[0] in {"struct", "union", "enum"} and
+                          key not in self._definition_tags)
+        if new_definition:
+            self._definition_tags.add(key)
+            self._resolved_types.clear()
+        if not new_definition and cached is not None and (key[0] != "id" or cached[0] is typ):
+            return cached[1]
         self._resolving_types.add(key)
         try:
-            return self._resolve_type_uncached(typ)
+            result = self._resolve_type_uncached(typ)
+            self._resolved_types[key] = (typ, result)
+            return result
         finally:
             self._resolving_types.remove(key)
 
@@ -287,7 +443,10 @@ class Checker:
             result = typ.copy()
             result.fields = []
             for field in typ.fields or []:
-                result.fields.append(Field(field.name, self.resolve_type(field.type), field.declarator,
+                field_type = self.resolve_type(field.type)
+                if field_type.kind == "enum" and field_type.values is not None:
+                    self.register_enum(field_type, field.declarator)
+                result.fields.append(Field(field.name, field_type, field.declarator,
                                            field.line, field.column))
             if typ.name:
                 existing = self.lookup_tag(typ.name)
@@ -328,6 +487,7 @@ class Checker:
                 return
             self.error(f"redeclaration of typedef '{name}'", node)
         self.typedefs[-1][name] = typ
+        self._resolved_types.clear()
 
     def compatible(self, left: Type | None, right: Type | None) -> bool:
         left = self.resolve_type(left)
@@ -428,6 +588,13 @@ class Checker:
             if expression is not None:
                 self.check_expr(expression)
                 current = self.constant_integer(expression)
+            enum_key = (id(self.scopes[-1]), name)
+            if enum_key in self._registered_enums:
+                existing = self.lookup(name)
+                if existing is not None and existing.kind == "enum_constant" and existing.value == current:
+                    current += 1
+                    continue
+            self._registered_enums.add(enum_key)
             self.declare(Symbol(name, base, "enum_constant", current), node)
             current += 1
 
@@ -436,6 +603,9 @@ class Checker:
         enum_definition = declaration.spec.base.kind == "enum" and declaration.spec.base.values is not None
         if not declaration.declarators:
             if base and base.kind in {"struct", "union", "enum"} and base.name:
+                if base.fields is not None or base.values is not None:
+                    self._definition_tags.add((base.kind, base.name))
+                    self._resolved_types.clear()
                 self.tags[-1][base.name] = base
             if enum_definition:
                 self.register_enum(declaration.spec.base, declaration)
@@ -447,6 +617,7 @@ class Checker:
             typ = self.resolve_type(declarator.resolved_type)
             if typ is None:
                 typ = self.resolve_type(base)
+            declarator.resolved_type = typ
             if "typedef" in declaration.spec.storage:
                 if not name:
                     self.error("typedef requires a name", declaration)
@@ -477,11 +648,11 @@ class Checker:
             param.type = self.resolve_type(param.type)
             if param.type.kind == "array":
                 param.type = pointer_to(param.type.element)
-                if param.declarator is not None:
-                    param.declarator.resolved_type = param.type
-                if function_type.params is not None and param_index < len(function_type.params):
-                    function_type.params[param_index] = param.type
-                function.declarator.resolved_type = function_type
+            if param.declarator is not None:
+                param.declarator.resolved_type = param.type
+            if function_type.params is not None and param_index < len(function_type.params):
+                function_type.params[param_index] = param.type
+            function.declarator.resolved_type = function_type
             if param.name:
                 symbol = Symbol(param.name, param.type, "variable")
                 self.declare(symbol, param)
@@ -638,6 +809,12 @@ class Checker:
                 self.check_initializer(child, None)
             return
         if typ.kind == "array":
+            if (typ.element and typ.element.kind in {"char", "bool"} and
+                    len(initializer.children) == 1 and
+                    initializer.children[0].value is not None and
+                    initializer.children[0].value.kind == "string"):
+                self.check_expr(initializer.children[0].value)
+                return
             for index, child in enumerate(initializer.children):
                 child_index = index
                 if child.designators and child.designators[0][0] == "index":
@@ -672,6 +849,8 @@ class Checker:
         if target is None or value is None:
             return True
         if target.kind == "array" and value.kind == "pointer":
+            if value.element and value.element.kind == "void":
+                return True
             return self.compatible(target.element, value.element)
         if target.kind == "pointer" and value.kind == "function":
             return bool(target.element and target.element.kind == "function" and
@@ -680,6 +859,8 @@ class Checker:
             return bool(value.element and value.element.kind == "function" and
                         self.compatible(target.return_type, value.element.return_type))
         if target.kind == "pointer" and value.kind == "array":
+            if value.element and value.element.kind == "void":
+                return True
             if target.element and target.element.kind == "void":
                 return True
             return self.compatible(target.element, value.element)

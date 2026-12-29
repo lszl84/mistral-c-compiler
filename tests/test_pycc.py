@@ -69,6 +69,18 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_integer_to_double_conversion(self):
         self.compile_and_run("native_double_convert.c", 0)
 
+    def test_sizeof_array_layout(self):
+        self.compile_and_run("native_sizeof.c", 0)
+
+    def test_data_only_object(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "data.c"
+            output = Path(directory) / "data.o"
+            source.write_text("int value = 1;\n")
+            result = pycc(str(source), "-c", "-o", str(output))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output.read_bytes()[:4], struct.pack("<I", 0xFEEDFACF))
+
     def test_switch_and_goto(self):
         self.compile_and_run("native_switch_goto.c", 4)
 
@@ -192,6 +204,24 @@ class FrontendTests(unittest.TestCase):
     def test_command_line_definition_with_value(self):
         result = pycc("-DANSWER=42", "-", "--frontend-only",
                       input_text="int value = ANSWER;\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_forward_declaration_then_definition(self):
+        result = pycc("-", "--frontend-only", input_text=(
+            "struct S; int g(struct S *); struct S { int x; };\n"
+            "int f(struct S *p) { return p->x; }\n"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_nested_enum_and_recursive_optimizer(self):
+        result = pycc("-", "--frontend-only", input_text=(
+            "struct Node { struct Node *next; enum { VALUE = 7 } value; };\n"
+            "int f(void) { return VALUE; }\n"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_standard_version_selection(self):
+        result = pycc("--std", "c99", "-", "--frontend-only", input_text=(
+            "#if __STDC_VERSION__ != 199901L\n#error wrong standard\n#endif\n"
+            "int value;\n"))
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_longjmp_builtin_has_status_argument(self):

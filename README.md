@@ -123,6 +123,22 @@ targets/build_libpng.sh
 Set `LIBPNG_DIR` or `LIBPNG_BUILD_DIR` to override the source or output
 locations.  The test finishes with `libpng passes test` and status 0.
 
+## Reduced libcurl smoke target
+
+`targets/build_curl.sh` builds every C source under curl's `lib` directory with
+pycc, using the tracked reduced arm64-macOS configuration in
+`targets/curl_config_mac_arm64.h`.  It links those objects with a small smoke
+program that initializes libcurl, creates and cleans up an easy handle, and
+prints `curl_version()`:
+
+```sh
+targets/build_curl.sh
+```
+
+Set `CURL_DIR`, `CURL_BUILD_DIR`, or `CURL_CONFIG` to override the source,
+output, or configuration locations.  This verifies a reduced libcurl build; it
+does not claim a complete curl CLI, TLS, IPv6, or threaded-resolver port.
+
 ## Reference drafts
 
 Freely available WG14 drafts are in `reference/`:
@@ -146,7 +162,6 @@ Native tests compile and run programs using only pycc and the standard linker.
 
 ## Project porting status
 
-`targets/PORTING.md` records the successful native cJSON build and run, and
-`targets/build_zlib.sh` and `targets/build_libpng.sh` reproduce the successful
-zlib and libpng test runs.  The curl target is not claimed as a completed native
-port; it requires further backend and header-support work.
+`targets/PORTING.md` records the successful native cJSON, zlib, and libpng build
+and test runs, plus the reduced libcurl smoke build.  A complete curl CLI, TLS,
+IPv6, and threaded-resolver port is not claimed.

@@ -41,7 +41,8 @@ class Preprocessed:
 
 class Preprocessor:
     def __init__(self, source: str, filename: str = "<input>",
-                 include_dirs: Iterable[str] = (), defines: Iterable[str] = ()):
+                 include_dirs: Iterable[str] = (), defines: Iterable[str] = (),
+                 std: str = "c11"):
         self.source = source
         self.filename = filename
         self.include_dirs = list(include_dirs)
@@ -53,6 +54,14 @@ class Preprocessor:
         if not filename.startswith("<"):
             self.include_stack.append(os.path.abspath(filename))
         self._install_builtins()
+        versions = {
+            "c99": "199901L", "c11": "201112L", "c17": "201712L", "c23": "202311L",
+        }
+        if std in {"c89", "c90"}:
+            self.macros.pop("__STDC_VERSION__", None)
+        else:
+            self.macros["__STDC_VERSION__"] = self._object_macro(
+                "__STDC_VERSION__", versions.get(std, "201112L"))
         for definition in defines:
             self.define_from_text(definition, "<command-line>")
         if "NDEBUG" in self.macros:
@@ -61,6 +70,8 @@ class Preprocessor:
     def _install_builtins(self) -> None:
         self.macros["__STDC__"] = self._object_macro("__STDC__", "1")
         self.macros["__STDC_HOSTED__"] = self._object_macro("__STDC_HOSTED__", "1")
+        for name in ("__APPLE__", "__arm64__", "__aarch64__", "__LP64__"):
+            self.macros[name] = self._object_macro(name, "1")
         self.macros["__STDC_VERSION__"] = self._object_macro("__STDC_VERSION__", "202311L")
         # __cplusplus is intentionally not defined in a C translation unit.
         # Defining it to 0 would still make #ifdef __cplusplus true.
@@ -91,12 +102,64 @@ class Preprocessor:
             "SIZEOF_DOUBLE": "8", "SIZEOF_LONG_DOUBLE": "16",
         }.items():
             self.macros[name] = self._object_macro(name, text)
+        for name, text in {
+            "UINT32_MAX": "4294967295U", "UINT16_MAX": "65535U",
+            "INT64_MAX": "9223372036854775807L", "UINT64_MAX": "18446744073709551615UL",
+            "INT64_MIN": "(-9223372036854775807L-1)",
+            "AF_UNSPEC": "0", "AF_UNIX": "1", "AF_INET": "2", "AF_INET6": "30",
+            "PF_UNSPEC": "0", "PF_UNIX": "1", "PF_INET": "2", "PF_INET6": "30",
+            "SOCK_STREAM": "1", "SOCK_DGRAM": "2", "SOCK_RAW": "3",
+            "SOL_SOCKET": "0xffff", "SO_REUSEADDR": "0x0004", "SO_NOSIGPIPE": "0x1022",
+            "SO_KEEPALIVE": "0x0008", "O_EXCL": "0x00000800",
+            "SIGPIPE": "13", "SIG_DFL": "0", "SIG_IGN": "1",
+            "EINVAL": "22", "EAGAIN": "35", "EWOULDBLOCK": "35", "EINTR": "4", "ENOMEM": "12",
+            "EINPROGRESS": "36", "EALREADY": "37", "ECONNRESET": "54",
+            "ENOTCONN": "57", "EPIPE": "32", "EBADF": "9", "ENOENT": "2",
+            "EACCES": "13", "EEXIST": "17", "ENOSPC": "28", "EMFILE": "24",
+            "ENFILE": "23", "EISCONN": "56", "ESHUTDOWN": "58",
+            "ETOOMANYREFS": "59", "ETIMEDOUT": "60", "ECONNREFUSED": "61",
+            "EHOSTUNREACH": "65", "ENOBUFS": "55", "EADDRINUSE": "48",
+            "EADDRNOTAVAIL": "49", "ENETDOWN": "50", "ENETUNREACH": "51",
+            "ENETRESET": "52", "ECONNABORTED": "53", "EOPNOTSUPP": "102",
+            "EPROTONOSUPPORT": "43", "EAFNOSUPPORT": "47", "ENOTSOCK": "88",
+            "EDESTADDRREQ": "39", "EMSGSIZE": "40", "EPROTOTYPE": "41",
+            "ENOPROTOOPT": "42", "EISDIR": "21", "ENOTDIR": "20", "ENOTEMPTY": "66",
+            "FIONBIO": "0x8004667e", "FIONREAD": "0x4004667f",
+            "O_NONBLOCK": "0x00000004", "O_CLOEXEC": "0x01000000",
+            "F_DUPFD": "0", "F_GETFD": "1", "F_SETFD": "2", "F_GETFL": "3",
+            "F_SETFL": "4", "F_GETOWN": "5", "F_SETOWN": "6", "FD_CLOEXEC": "1",
+            "MSG_NOSIGNAL": "0x80000", "TCP_NODELAY": "0x01", "FD_SETSIZE": "1024",
+            "S_IRUSR": "0400", "S_IWUSR": "0200", "S_IXUSR": "0100",
+            "S_IRGRP": "0040", "S_IWGRP": "0020", "S_IXGRP": "0010",
+            "S_IROTH": "0004", "S_IWOTH": "0002", "S_IXOTH": "0001",
+            "INADDR_ANY": "0", "INADDR_BROADCAST": "0xffffffff", "INADDR_NONE": "0xffffffff",
+            "st_atime": "st_atimespec.tv_sec", "st_mtime": "st_mtimespec.tv_sec",
+            "st_ctime": "st_ctimespec.tv_sec", "st_birthtime": "st_birthtimespec.tv_sec",
+            "IPPROTO_IP": "0", "IPPROTO_TCP": "6", "IPPROTO_UDP": "17", "SOL_TCP": "6",
+        }.items():
+            self.macros[name] = self._object_macro(name, text)
         self.define_directive("va_start(ap, last) __builtin_va_start(ap, last)", 1)
         self.define_directive("va_end(ap) __builtin_va_end(ap)", 1)
         self.define_directive("va_arg(ap, type) __builtin_va_arg(ap, type)", 1)
         self.define_directive("va_copy(dest, src) __builtin_va_copy(dest, src)", 1)
         self._set_assert_macro()
         self.define_directive("offsetof(type, member) __builtin_offsetof(type, member)", 1)
+        self.define_directive("FD_ZERO(p) memset((p), 0, sizeof(*(p)))", 1)
+        self.define_directive("FD_SET(fd, p) ((p)->fds_bits[(fd) / 32] |= (1U << ((fd) % 32)))", 1)
+        self.define_directive("FD_CLR(fd, p) ((p)->fds_bits[(fd) / 32] &= ~(1U << ((fd) % 32)))", 1)
+        self.define_directive("FD_ISSET(fd, p) ((p)->fds_bits[(fd) / 32] & (1U << ((fd) % 32)))", 1)
+        for name, value in {
+            "S_IFMT": "0170000", "S_IFSOCK": "0140000", "S_IFLNK": "0120000",
+            "S_IFREG": "0100000", "S_IFBLK": "0060000", "S_IFDIR": "0040000",
+            "S_IFCHR": "0020000", "S_IFIFO": "0010000",
+        }.items():
+            self.macros[name] = self._object_macro(name, value)
+        for name, value in {
+            "S_ISBLK": "S_IFBLK", "S_ISCHR": "S_IFCHR", "S_ISDIR": "S_IFDIR",
+            "S_ISFIFO": "S_IFIFO", "S_ISREG": "S_IFREG", "S_ISLNK": "S_IFLNK",
+            "S_ISSOCK": "S_IFSOCK",
+        }.items():
+            self.define_directive(f"{name}(m) (((m) & S_IFMT) == {value})", 1)
 
     def _set_assert_macro(self) -> None:
         if "NDEBUG" in self.macros:

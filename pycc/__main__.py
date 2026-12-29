@@ -46,8 +46,8 @@ def read_source(name: str) -> tuple[str, str]:
 
 
 def frontend(source: str, filename: str, defines: list[str], include_dirs: list[str] | None = None,
-             optimize_enabled: bool = True):
-    parsed = preprocess(source, filename, include_dirs=include_dirs or [], defines=defines)
+             optimize_enabled: bool = True, std: str = "c11"):
+    parsed = preprocess(source, filename, include_dirs=include_dirs or [], defines=defines, std=std)
     for diagnostic in parsed.diagnostics:
         print(diagnostic.format(), file=sys.stderr)
     program = Parser(parsed, filename).parse()
@@ -66,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         source, filename = read_source(args.input)
         if args.E:
-            parsed = preprocess(source, filename, include_dirs=args.I, defines=args.D)
+            parsed = preprocess(source, filename, include_dirs=args.I, defines=args.D, std=args.std)
             for diagnostic in parsed.diagnostics:
                 print(diagnostic.format(), file=sys.stderr)
             text = "\n".join(parsed.includes + parsed.pragmas)
@@ -80,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         parsed, program = frontend(source, filename, args.D, args.I,
-                                   optimize_enabled=not args.O or args.O[-1] != "0")
+                                   optimize_enabled=not args.O or args.O[-1] != "0", std=args.std)
         if args.frontend_only:
             return 0
         if args.S:

@@ -112,6 +112,9 @@ class Parser:
         if tok.value in {"struct", "union", "enum"}:
             return True
         if tok.kind == "IDENT" and self.is_typedef_name(offset):
+            next_value = self.tokens[self.i + offset + 1].value if self.i + offset + 1 < len(self.tokens) else ""
+            if next_value in {"=", ";", "->", "."}:
+                return False
             return True
         return False
 

@@ -545,8 +545,12 @@ class ScalarCompiler:
                 value = float(value)
             data = struct.pack("<d", value)
         else:
-            data = int(value).to_bytes(size, "little", signed=False)
-        self.data[offset:offset + size] = data
+            number = int(value)
+            if typ.signed is True:
+                data = number.to_bytes(size, "little", signed=True)
+            else:
+                data = (number & ((1 << (size * 8)) - 1)).to_bytes(size, "little", signed=False)
+            self.data[offset:offset + size] = data
 
     def initialize_data_child(self, typ: Type, child, base: int) -> None:
         typ = self.resolve_type(typ)
@@ -607,6 +611,11 @@ class ScalarCompiler:
         typ = self.resolve_type(typ)
         if typ.kind == "array":
             element = typ.element
+            if (element and element.kind in {"char", "bool"} and
+                    len(init.children) == 1 and init.children[0].value is not None and
+                    init.children[0].value.kind == "string"):
+                self.initialize_data_child(typ, init.children[0], base)
+                return
             for index, child in enumerate(init.children):
                 self.initialize_data_child(element, child, base + index * self.type_size(element))
             return
@@ -727,8 +736,6 @@ class ScalarCompiler:
                     self.global_types[name] = symbol.type
                 elif symbol.kind == "function" and name not in self.functions:
                     self.external_declarations.add(name)
-        if not self.functions:
-            self.error("native backend requires at least one function")
         if include_start and "main" not in self.functions:
             self.error("linking an executable requires a main function")
 
@@ -990,6 +997,8 @@ class ScalarCompiler:
                 for child in node.children:
                     if isinstance(child, Stmt):
                         collect(child)
+            elif node.kind == "label" and node.children:
+                collect(node.children[0])
 
         collect(statement.children[1])
         b = self.builder
@@ -1031,6 +1040,11 @@ class ScalarCompiler:
         self.emit_zero_memory(context, base_temp, self.type_size(typ))
         if typ.kind == "array":
             element_type = typ.element
+            if (element_type and element_type.kind in {"char", "bool"} and
+                    len(init.children) == 1 and init.children[0].value is not None and
+                    init.children[0].value.kind == "string"):
+                self.emit_initializer_child(context, typ, init.children[0], base_temp, 0)
+                return
             for index, child in enumerate(init.children):
                 child_offset = index * self.type_size(element_type)
                 if child.designators:
@@ -1373,7 +1387,19 @@ class ScalarCompiler:
         value = integer_value(expression)
         if value is not None:
             return value
-        if expression.kind == "name":
+        kind = expression.kind
+        if kind == "sizeof_type":
+            return self.type_size(expression.value)
+        if kind == "sizeof":
+            child = expression.children[0]
+            if child.kind == "string":
+                return len(self.decode_string(child))
+            return self.type_size(child.extra.get("type"))
+        if kind == "alignof_type":
+            return self.type_alignment(expression.value)
+        if kind == "alignof":
+            return self.type_alignment(expression.children[0].extra.get("type"))
+        if kind == "name":
             symbol = expression.extra.get("symbol")
             if symbol is None and self.checker is not None:
                 symbol = self.checker.lookup(expression.value)
@@ -1381,8 +1407,55 @@ class ScalarCompiler:
                 return symbol.value
             if expression.value in self.integer_constants:
                 return self.integer_constants[expression.value]
-        if expression.kind == "cast":
+            return None
+        if kind == "cast":
             return self.native_integer(expression.children[0])
+        if kind == "unary":
+            operand = self.native_integer(expression.children[0])
+            if operand is None:
+                return None
+            op = expression.value
+            if op == "+": return operand
+            if op == "-": return -operand
+            if op == "~": return ~operand
+            if op == "!": return int(not operand)
+            return None
+        if kind == "binary":
+            left = self.native_integer(expression.children[0])
+            right = self.native_integer(expression.children[1])
+            if left is None or right is None:
+                return None
+            op = expression.value
+            try:
+                if op == "+": return left + right
+                if op == "-": return left - right
+                if op == "*": return left * right
+                if op in {"/", "%"} and right:
+                    quotient = abs(left) // abs(right)
+                    if (left < 0) != (right < 0):
+                        quotient = -quotient
+                    return quotient if op == "/" else left - quotient * right
+                if op == "<<": return left << right
+                if op == ">>": return left >> right
+                if op == "&": return left & right
+                if op == "|": return left | right
+                if op == "^": return left ^ right
+                if op == "==": return int(left == right)
+                if op == "!=": return int(left != right)
+                if op == "<": return int(left < right)
+                if op == "<=": return int(left <= right)
+                if op == ">": return int(left > right)
+                if op == ">=": return int(left >= right)
+                if op == "&&": return int(bool(left) and bool(right))
+                if op == "||": return int(bool(left) or bool(right))
+            except (ArithmeticError, ValueError):
+                return None
+            return None
+        if kind == "conditional":
+            condition = self.native_integer(expression.children[0])
+            if condition is None:
+                return None
+            return self.native_integer(expression.children[1] if condition else expression.children[2])
         return None
 
     def is_double_type(self, typ: Type | None) -> bool:

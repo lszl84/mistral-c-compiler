@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+CURL_DIR=${CURL_DIR:-$ROOT/../curl}
+BUILD=${CURL_BUILD_DIR:-$ROOT/build/curl}
+CONFIG=${CURL_CONFIG:-$ROOT/targets/curl_config_mac_arm64.h}
+
+if [ ! -f "$CURL_DIR/include/curl/curl.h" ]; then
+    echo "curl not found at $CURL_DIR; downloading it..." >&2
+    mkdir -p "$(dirname -- "$CURL_DIR")"
+    git clone --depth 1 https://github.com/curl/curl.git "$CURL_DIR"
+fi
+
+# This is a reduced pycc target, not a generated production curl configuration.
+cp "$CONFIG" "$CURL_DIR/lib/curl_config.h"
+rm -rf "$BUILD/lib"
+rm -f "$BUILD/curl_smoke" "$BUILD/curl_smoke.o"
+mkdir -p "$BUILD"
+cd "$ROOT"
+
+find "$CURL_DIR/lib" -type f -name '*.c' | sort | while IFS= read -r source; do
+    relative=${source#"$CURL_DIR/"}
+    output="$BUILD/$relative.o"
+    mkdir -p "$(dirname -- "$output")"
+    python3 -m pycc "$source" -c \
+        -DHAVE_CONFIG_H -DBUILDING_LIBCURL -DCURL_STATICLIB \
+        -I"$CURL_DIR/lib" -I"$CURL_DIR/include" -o "$output"
+done
+
+python3 -m pycc "$ROOT/targets/curl_smoke.c" -DCURL_STATICLIB \
+    -I"$CURL_DIR/include" -c -o "$BUILD/curl_smoke.o"
+
+SDK=${MACOSX_SDK:-$(xcrun --show-sdk-path)}
+if [ -f "$SDK/usr/lib/libSystem.tbd" ]; then
+    SYSTEM="$SDK/usr/lib/libSystem.tbd"
+elif [ -f "$SDK/usr/lib/libSystem.B.tbd" ]; then
+    SYSTEM="$SDK/usr/lib/libSystem.B.tbd"
+else
+    echo "libSystem stub not found in $SDK" >&2
+    exit 1
+fi
+
+objects=$(find "$BUILD/lib" -type f -name '*.o' | sort)
+# Word splitting is intentional: these are pycc-generated object paths.
+# shellcheck disable=SC2086
+ld -arch arm64 -platform_version macos 11.0 11.0 \
+    -o "$BUILD/curl_smoke" "$BUILD/curl_smoke.o" $objects "$SYSTEM"
+
+"$BUILD/curl_smoke"
+printf 'Built and tested %s (reduced libcurl smoke target)\n' "$BUILD/curl_smoke"
