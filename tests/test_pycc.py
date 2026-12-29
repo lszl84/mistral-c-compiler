@@ -78,6 +78,15 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_small_aggregate_abi(self):
         self.compile_and_run("native_aggregate_abi.c", 0)
 
+    def test_large_aggregate_abi(self):
+        self.compile_and_run("native_large_aggregate.c", 0)
+
+    def test_aggregate_varargs(self):
+        self.compile_and_run("native_va_aggregate.c", 0)
+
+    def test_wide_string(self):
+        self.compile_and_run("native_wide_string.c", 0)
+
     def test_integer_promotions(self):
         self.compile_and_run("native_promotions.c", 0)
 

@@ -265,6 +265,7 @@ class FunctionContext:
         self.va_entry_slot: int | None = None
         self.va_stack_offset = 0
         self.aggregate_return_slot: int | None = None
+        self.hidden_ptr_slot: int | None = None
 
     def alloc_temp(self, count: int = 1) -> int:
         if self.temp_depth + count > 32:
@@ -296,6 +297,7 @@ class ScalarCompiler:
         self.global_types: dict[str, Type] = {}
         self.string_symbols: dict[int, ObjectSymbol] = {}
         self.string_counter = 0
+        self.max_aggregate_return_size = 16
         self.integer_constants = {
             "INT_MAX": (1 << 31) - 1, "INT_MIN": -(1 << 31),
             "UINT_MAX": (1 << 32) - 1, "LONG_MAX": (1 << 63) - 1,
@@ -469,8 +471,12 @@ class ScalarCompiler:
         if typ.kind in {"int", "enum", "float"}:
             return 4
         if typ.kind == "array":
-            length = self.native_integer(typ.length) if typ.length is not None else 0
-            return (length or 0) * self.type_size(typ.element)
+            if typ.length is None:
+                return 0
+            length = self.native_integer(typ.length)
+            if length is None:
+                self.error("native backend does not support variable-length arrays", typ.length)
+            return length * self.type_size(typ.element)
         if typ.kind in {"struct", "union"}:
             return self.struct_layout(typ)[1]
         # pointers, long, double, functions, and other scalar slots
@@ -595,6 +601,16 @@ class ScalarCompiler:
                 data = (number & ((1 << (size * 8)) - 1)).to_bytes(size, "little", signed=False)
         self.data[offset:offset + size] = data
 
+    def is_string_array(self, typ: Type | None, value: Expr) -> bool:
+        typ = self.resolve_type(typ)
+        expression = value if isinstance(value, Expr) else value.value
+        if typ is None or typ.kind != "array" or typ.element is None or expression is None or expression.kind != "string":
+            return False
+        text = expression.value.lstrip()
+        if text.startswith(("L\"", "u\"", "U\"")):
+            return self.is_integer_type(typ.element)
+        return typ.element.kind in {"char", "bool"}
+
     def initialize_data_child(self, typ: Type, child, base: int) -> None:
         typ = self.resolve_type(typ)
         if child.children:
@@ -633,7 +649,7 @@ class ScalarCompiler:
                 self.data_relocations.append(ObjectRelocation(base, "_" + value.value,
                                                               "unsigned", "data"))
                 return
-        if typ.kind == "array" and typ.element and typ.element.kind in {"char", "bool"} and value.kind == "string":
+        if self.is_string_array(typ, value):
             data = self.decode_string(value)
             self.data[base:base + len(data)] = data
             return
@@ -694,9 +710,7 @@ class ScalarCompiler:
         typ = self.resolve_type(typ)
         if typ.kind == "array":
             element = typ.element
-            if (element and element.kind in {"char", "bool"} and
-                    len(init.children) == 1 and init.children[0].value is not None and
-                    init.children[0].value.kind == "string"):
+            if len(init.children) == 1 and self.is_string_array(typ, init.children[0]):
                 self.initialize_data_child(typ, init.children[0], base)
                 return
             for index, child in enumerate(init.children):
@@ -845,6 +859,19 @@ class ScalarCompiler:
             self.builder.branch("bl_ext", "_exit")
             self.builder.emit(0xD65F03C0)  # ret if exit unexpectedly returns
 
+        return_types = [function.return_type for function in self.functions.values()]
+        if self.checker is not None:
+            return_types.extend(symbol.type.return_type for symbol in self.checker.scopes[0].values()
+                                if symbol.kind == "function")
+        for typ in return_types:
+            try:
+                resolved = self.resolve_type(typ)
+                if resolved is not None and resolved.kind in {"struct", "union"}:
+                    self.max_aggregate_return_size = max(self.max_aggregate_return_size,
+                                                         self.type_size(resolved))
+            except CompileError:
+                pass
+
         for function in self.functions.values():
             self.emit_function(function)
         code, offsets = self.builder.build()
@@ -890,6 +917,9 @@ class ScalarCompiler:
     def emit_function(self, function: FunctionDef) -> None:
         slots, local_types, local_bytes, static_symbols = self.collect_locals(function)
         function_type = self.resolve_type(function.declarator.resolved_type)
+        function_return_type = self.resolve_type(function_type.return_type if function_type is not None else function.return_type)
+        large_return = (function_return_type is not None and function_return_type.kind in {"struct", "union"} and
+                        self.type_size(function_return_type) > 16)
         variadic = function_type is not None and function_type.variadic
         stack_bytes = self.parameter_stack_bytes(function)
         va_entry_slot = None
@@ -900,7 +930,11 @@ class ScalarCompiler:
         # Small aggregate returns use a stable per-function memory slot so an
         # address remains valid while the caller copies the returned value.
         aggregate_return_slot = self.align(local_bytes, 8)
-        local_bytes = aggregate_return_slot + 16
+        local_bytes = aggregate_return_slot + self.max_aggregate_return_size
+        hidden_ptr_slot = None
+        if large_return:
+            hidden_ptr_slot = self.align(local_bytes, 8)
+            local_bytes = hidden_ptr_slot + 8
         # Locals, temporary expression storage, saved LR, and alignment.
         frame_size = self.align(local_bytes + 32 * 8 + 16, 16)
         context = FunctionContext(self, function, slots, frame_size,
@@ -908,6 +942,7 @@ class ScalarCompiler:
                                   static_symbols=static_symbols)
         context.va_entry_slot = va_entry_slot
         context.aggregate_return_slot = aggregate_return_slot
+        context.hidden_ptr_slot = hidden_ptr_slot
         context.symbol_slots = self.current_symbol_slots
         context.symbol_types = self.current_symbol_types
         context.symbol_static = self.current_symbol_static
@@ -921,6 +956,8 @@ class ScalarCompiler:
         self.builder.emit(str_reg(LR, SP, frame_size - 8))
         if va_entry_slot is not None:
             self.builder.emit(str_reg(9, SP, va_entry_slot))
+        if hidden_ptr_slot is not None:
+            self.builder.emit(str_reg(8, SP, hidden_ptr_slot))
         integer_argument = 0
         double_argument = 0
         stack_offset = 0
@@ -991,6 +1028,8 @@ class ScalarCompiler:
             self.builder.emit(fmov_s_from_w(0, 0))
         if return_type is not None and return_type.kind in {"struct", "union"} and self.type_size(return_type) == 16:
             self.builder.emit_many(load_immediate(1, 0))
+        if return_type is not None and return_type.kind in {"struct", "union"} and self.type_size(return_type) > 16:
+            self.builder.emit(ldr(0, SP, context.hidden_ptr_slot))
         self.emit_epilogue(context)
 
     def emit_stack_sub(self, size: int) -> None:
@@ -1031,17 +1070,22 @@ class ScalarCompiler:
             return_type = self.resolve_type(context.function.return_type)
             if return_type is not None and return_type.kind in {"struct", "union"}:
                 aggregate_size = self.type_size(return_type)
-                if aggregate_size not in {8, 16}:
-                    self.error("native backend currently supports only 8- and 16-byte aggregate returns", statement)
                 if statement.children:
                     self.emit_expr(context, statement.children[0])
-                    if aggregate_size == 16:
-                        b.emit(ldr(1, 0, 8))
-                    b.emit(ldr(0, 0))
+                    if aggregate_size <= 16:
+                        if aggregate_size == 16:
+                            b.emit(ldr(1, 0, 8))
+                        b.emit(ldr(0, 0))
+                    else:
+                        b.emit(ldr(1, SP, context.hidden_ptr_slot))
+                        self.emit_aggregate_copy_registers(0, 1, aggregate_size)
+                        b.emit(ldr(0, SP, context.hidden_ptr_slot))
                 else:
                     b.emit_many(load_immediate(0, 0))
                     if aggregate_size == 16:
                         b.emit_many(load_immediate(1, 0))
+                    elif aggregate_size > 16:
+                        b.emit(ldr(0, SP, context.hidden_ptr_slot))
             elif statement.children:
                 self.emit_expr(context, statement.children[0])
                 if self.is_float_type(return_type):
@@ -1209,9 +1253,7 @@ class ScalarCompiler:
         self.emit_zero_memory(context, base_temp, self.type_size(typ))
         if typ.kind == "array":
             element_type = typ.element
-            if (element_type and element_type.kind in {"char", "bool"} and
-                    len(init.children) == 1 and init.children[0].value is not None and
-                    init.children[0].value.kind == "string"):
+            if len(init.children) == 1 and self.is_string_array(typ, init.children[0]):
                 self.emit_initializer_child(context, typ, init.children[0], base_temp, 0)
                 return
             for index, child in enumerate(init.children):
@@ -1298,7 +1340,7 @@ class ScalarCompiler:
             elif child.children:
                 self.emit_initializer_child(context, typ, child.children[0], destination, 0)
         elif child.value is not None:
-            if typ.kind == "array" and typ.element and typ.element.kind in {"char", "bool"} and child.value.kind == "string":
+            if self.is_string_array(typ, child.value):
                 data = self.decode_string(child.value)
                 for index, byte in enumerate(data[:self.type_size(typ)]):
                     b.emit(ldr(0, SP, destination))
@@ -1342,7 +1384,7 @@ class ScalarCompiler:
                     self.builder.emit(str_reg(0, SP, source))
                     self.emit_aggregate_copy(context, typ, destination, source)
                     context.release_temp()
-                elif typ.kind == "array" and typ.element and typ.element.kind in {"char", "bool"} and initializer.value is not None and initializer.value.kind == "string":
+                elif initializer.value is not None and self.is_string_array(typ, initializer.value):
                     self.emit_zero_memory(context, destination, self.type_size(typ))
                     child = Init(initializer.value)
                     self.emit_initializer_child(context, typ, child, destination, 0)
@@ -1928,30 +1970,44 @@ class ScalarCompiler:
 
     def decode_string(self, expression: Expr) -> bytes:
         text = expression.value
-        pieces: list[bytes] = []
-        # String literals are concatenated by the parser into one node.  Decode
-        # each quoted piece so adjacent literals retain their C semantics.
         pattern = re.compile(r'(?:u8|u|U|L)?"(?:\\.|[^"\\])*"')
-        for match in pattern.finditer(text):
-            literal = match.group(0)
-            prefix = ""
+        first = pattern.search(text)
+        prefix = ""
+        if first is not None:
+            literal = first.group(0)
             for candidate in ("u8", "u", "U", "L"):
                 if literal.startswith(candidate) and literal[len(candidate)] == '"':
                     prefix = candidate
+                    break
+        pieces: list[bytes | str] = []
+        for match in pattern.finditer(text):
+            literal = match.group(0)
+            for candidate in ("u8", "u", "U", "L"):
+                if literal.startswith(candidate) and literal[len(candidate)] == '"':
                     literal = literal[len(candidate):]
                     break
             try:
                 value = python_ast.literal_eval(literal)
                 if isinstance(value, bytes):
-                    data = value
+                    if prefix in {"L", "U", "u"}:
+                        pieces.append(value.decode("utf-8"))
+                    else:
+                        pieces.append(value)
+                elif prefix in {"L", "U", "u"}:
+                    pieces.append(value)
                 else:
-                    data = str(value).encode("utf-8")
-                pieces.append(data)
+                    pieces.append(value.encode("utf-8"))
             except Exception:
                 self.error("could not decode C string literal", expression)
         if not pieces:
             self.error("could not decode C string literal", expression)
-        return b"".join(pieces) + b"\0"
+        if prefix in {"L", "U"}:
+            value = "".join(piece for piece in pieces if isinstance(piece, str))
+            return value.encode("utf-32-le") + b"\0" * 4
+        if prefix == "u":
+            value = "".join(piece for piece in pieces if isinstance(piece, str))
+            return value.encode("utf-16-le") + b"\0" * 2
+        return b"".join(piece for piece in pieces if isinstance(piece, bytes)) + b"\0"
 
     def emit_string(self, expression: Expr) -> ObjectSymbol:
         key = id(expression)
@@ -2401,8 +2457,67 @@ class ScalarCompiler:
             return
         self.error(f"unsupported native vararg built-in '{name}'", expression)
 
+    def emit_aggregate_copy_registers(self, source: int, destination: int, size: int) -> None:
+        b = self.builder
+        chunk = 0
+        while chunk < size:
+            amount = min(2048, size - chunk)
+            for offset in range(0, amount, 8):
+                if offset + 8 <= amount:
+                    b.emit(ldr(3, source, offset))
+                    b.emit(str_reg(3, destination, offset))
+                else:
+                    for byte in range(offset, amount):
+                        b.emit(0x39400000 | (byte << 10) | (source << 5) | 3)
+                        b.emit(0x39000000 | (byte << 10) | (destination << 5) | 3)
+            chunk += amount
+            if chunk < size:
+                self.emit_address_offset(source, source, amount)
+                self.emit_address_offset(destination, destination, amount)
+
+    def emit_aggregate_va_arg(self, context: FunctionContext, expression: Expr, typ: Type) -> None:
+        size = self.type_size(typ)
+        destination_count = (size + 7) // 8
+        temporary = context.alloc_temp(3)
+        destination = context.alloc_temp(destination_count)
+        b = self.builder
+        argument = expression.children[0]
+        self.emit_expr(context, argument)
+        b.emit(str_reg(0, SP, temporary))
+        self.emit_lvalue_address(context, argument)
+        b.emit(str_reg(0, SP, temporary + 8))
+        b.emit(ldr(2, SP, temporary))
+        if size > 16:
+            b.emit(ldr(2, 2))
+        self.emit_address_offset(1, SP, destination)
+        chunk = 0
+        while chunk < size:
+            amount = min(2048, size - chunk)
+            for offset in range(0, amount, 8):
+                if offset + 8 <= amount:
+                    b.emit(ldr(3, 2, offset))
+                    b.emit(str_reg(3, 1, offset))
+                else:
+                    for byte in range(offset, amount):
+                        b.emit(0x39400000 | (byte << 10) | (2 << 5) | 3)
+                        b.emit(0x39000000 | (byte << 10) | (1 << 5) | 3)
+            chunk += amount
+            if chunk < size:
+                self.emit_address_offset(2, 2, amount)
+                self.emit_address_offset(1, 1, amount)
+        b.emit(ldr(0, SP, temporary))
+        self.emit_address_offset(0, 0, 8 if size > 16 else self.align(size, 8))
+        b.emit(ldr(2, SP, temporary + 8))
+        b.emit(str_reg(0, 2))
+        self.emit_address_offset(0, SP, destination)
+        context.release_temp(destination_count)
+        context.release_temp(3)
+
     def emit_va_arg(self, context: FunctionContext, expression: Expr) -> None:
         typ = self.resolve_type(expression.extra["type_name"])
+        if typ is not None and typ.kind in {"struct", "union", "array"}:
+            self.emit_aggregate_va_arg(context, expression, typ)
+            return
         argument = expression.children[0]
         b = self.builder
         temporary = context.alloc_temp(3)
@@ -2525,8 +2640,13 @@ class ScalarCompiler:
                          self.type_size(resolved_expected) in {8, 16})
             promoted_float = optional and self.is_float_type(arg.extra.get("type"))
             float_arg = self.is_float_type(expected_type) and not optional and not aggregate
+            large_aggregate = resolved_expected is not None and resolved_expected.kind in {"struct", "union"} and \
+                self.type_size(resolved_expected) > 16
             double = (self.is_double_type(expected_type) or promoted_float) and not aggregate
-            if aggregate:
+            if optional and large_aggregate:
+                stack_arguments.append((index, stack_offset, 8))
+                stack_offset += 8
+            elif aggregate:
                 registers_needed = argument_sizes[index] // 8
                 if not optional and integer_argument + registers_needed <= 8:
                     for chunk in range(registers_needed):
@@ -2564,6 +2684,10 @@ class ScalarCompiler:
                     elif chunk_size == 4:
                         b.emit(load_w(15, SP, source))
                         b.emit(store_w(15, SP, destination))
+        aggregate_return = self.resolve_type(return_type)
+        if aggregate_return is not None and aggregate_return.kind in {"struct", "union"} and \
+                self.type_size(aggregate_return) > 16:
+            self.emit_address_offset(8, SP, context.aggregate_return_slot)
         if not direct:
             b.emit(blr(16))
         elif local_function is not None:
@@ -2572,14 +2696,12 @@ class ScalarCompiler:
             b.branch("bl_ext", "_" + callee.value)
         if outgoing:
             self.emit_stack_add(outgoing)
-        aggregate_return = self.resolve_type(return_type)
         if aggregate_return is not None and aggregate_return.kind in {"struct", "union"}:
             aggregate_size = self.type_size(aggregate_return)
-            if aggregate_size not in {8, 16}:
-                self.error("native backend currently supports only 8- and 16-byte aggregate returns", expression)
-            b.emit(str_reg(0, SP, context.aggregate_return_slot))
-            if aggregate_size == 16:
-                b.emit(str_reg(1, SP, context.aggregate_return_slot + 8))
+            if aggregate_size <= 16:
+                b.emit(str_reg(0, SP, context.aggregate_return_slot))
+                if aggregate_size == 16:
+                    b.emit(str_reg(1, SP, context.aggregate_return_slot + 8))
             self.emit_address_offset(0, SP, context.aggregate_return_slot)
         if self.is_integer_type(return_type):
             self.normalize_integer(return_type)

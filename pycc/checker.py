@@ -626,14 +626,21 @@ class Checker:
         def string_length(token: str) -> int | None:
             import ast
             quote = token.find('"')
+            prefix = token[:quote] if quote >= 0 else ""
             if quote >= 0:
                 token = token[quote:]
             try:
                 value = ast.literal_eval(token)
                 if isinstance(value, bytes):
+                    if prefix in {"L", "U", "u"}:
+                        value = value.decode("utf-8")
+                    else:
+                        return len(value) + 1
+                if prefix in {"L", "U"}:
                     return len(value) + 1
-                if isinstance(value, str):
-                    return len(value.encode()) + 1
+                if prefix == "u":
+                    return len(value.encode("utf-16-le")) // 2 + 1
+                return len(value.encode("utf-8")) + 1
             except (ValueError, SyntaxError):
                 pass
             return None
@@ -957,6 +964,10 @@ class Checker:
 
     def check_designated_initializer(self, typ: Type | None, designators, initializer: Init) -> None:
         if not designators:
+            if initializer.designators:
+                initializer = Init(value=initializer.value, designators=[],
+                                   children=initializer.children, line=initializer.line,
+                                   column=initializer.column)
             self.check_initializer(initializer, typ)
             return
         typ = self.resolve_type(typ)
@@ -976,6 +987,16 @@ class Checker:
             self.check_designated_initializer(field.type, designators[1:], initializer)
             return
         self.error("unsupported initializer designator", initializer)
+
+    def is_string_array(self, typ: Type | None, value: Expr) -> bool:
+        typ = self.resolve_type(typ)
+        expression = value if isinstance(value, Expr) else value.value
+        if typ is None or typ.kind != "array" or typ.element is None or expression is None or expression.kind != "string":
+            return False
+        text = expression.value.lstrip()
+        if text.startswith(("L\"", "u\"", "U\"")):
+            return self.is_integer(typ.element)
+        return typ.element.kind in {"char", "bool"}
 
     def check_initializer(self, initializer: Init, typ: Type | None) -> None:
         typ = self.resolve_type(typ)
@@ -1000,10 +1021,7 @@ class Checker:
                 self.check_initializer(child, None)
             return
         if typ.kind == "array":
-            if (typ.element and typ.element.kind in {"char", "bool"} and
-                    len(initializer.children) == 1 and
-                    initializer.children[0].value is not None and
-                    initializer.children[0].value.kind == "string"):
+            if len(initializer.children) == 1 and self.is_string_array(typ, initializer.children[0]):
                 self.check_expr(initializer.children[0].value)
                 return
             for index, child in enumerate(initializer.children):
@@ -1120,7 +1138,15 @@ class Checker:
                     result = Type("long_long" if long_long else "long" if is_long else "int",
                                   signed=not unsigned)
         elif kind == "string":
-            result = pointer_to(Type("char"))
+            text = expression.value.lstrip()
+            if text.startswith('L"'):
+                result = pointer_to(self.typedefs[0]["wchar_t"])
+            elif text.startswith('u"'):
+                result = pointer_to(Type("short", signed=False))
+            elif text.startswith('U"'):
+                result = pointer_to(Type("int", signed=False))
+            else:
+                result = pointer_to(Type("char"))
         elif kind == "name":
             symbol = self.lookup(expression.value)
             if symbol is None:
