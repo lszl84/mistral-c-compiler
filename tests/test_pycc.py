@@ -144,6 +144,9 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_function_address_relocation(self):
         self.compile_and_run("native_function_address.c", 0)
 
+    def test_pthread_abi(self):
+        self.compile_and_run("native_pthread.c", 0, expected_stdout="pthread ok\n")
+
     def test_arithmetic_operators(self):
         self.compile_and_run("native_operators.c", 121)
 

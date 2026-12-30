@@ -149,10 +149,10 @@ with pycc and links a small program with `ld`.  The smoke test opens an
 in-memory database, creates and populates a table, runs a `SELECT`, and verifies
 that the returned value is 42.
 
-The initial target uses standard malloc, POSIX locking, and
-`SQLITE_THREADSAFE=0` to avoid Apple zone-allocator and pthread dependencies.
-Both `sqlite3_close` and `sqlite3_close_v2` are exercised by the smoke test.
-True VLA and pthread support remain separate compiler milestones.
+The target uses standard malloc, POSIX locking, and `SQLITE_THREADSAFE=1`
+for pthread-backed thread safety.  Both `sqlite3_close` and
+`sqlite3_close_v2` are exercised by the smoke test.  True VLA support remains
+a separate compiler milestone.
 
 ```sh
 targets/build_sqlite.sh

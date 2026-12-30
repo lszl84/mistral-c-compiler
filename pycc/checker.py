@@ -121,9 +121,7 @@ class Checker:
                                            length=Expr("constant", "48"))
         self.typedefs[0]["sigjmp_buf"] = Type("array", element=Type("int", signed=True),
                                               length=Expr("constant", "49"))
-        for name in ("time_t", "clock_t", "off_t", "ino_t",
-                     "pthread_t", "pthread_mutex_t", "pthread_mutexattr_t", "pthread_cond_t",
-                     "pthread_condattr_t", "pthread_rwlock_t", "pthread_key_t", "pthread_once_t"):
+        for name in ("time_t", "clock_t", "off_t", "ino_t"):
             self.typedefs[0][name] = Type("long", signed=True)
         self.typedefs[0].update({
             "pid_t": Type("int", signed=True),
@@ -149,6 +147,57 @@ class Checker:
             self.typedefs[0][name] = typ
             self.tags[0][name] = typ
             return typ
+
+        def opaque_array(size: int) -> Type:
+            return Type("array", element=Type("char"), length=Expr("constant", str(size)))
+
+        pthread_attr_type = install_struct("_opaque_pthread_attr_t", [
+            Field("__sig", Type("long", signed=True)),
+            Field("__opaque", opaque_array(56)),
+        ])
+        pthread_mutexattr_type = install_struct("_opaque_pthread_mutexattr_t", [
+            Field("__sig", Type("long", signed=True)),
+            Field("__opaque", opaque_array(8)),
+        ])
+        pthread_mutex_type = install_struct("_opaque_pthread_mutex_t", [
+            Field("__sig", Type("long", signed=True)),
+            Field("__opaque", opaque_array(56)),
+        ])
+        pthread_cond_type = install_struct("_opaque_pthread_cond_t", [
+            Field("__sig", Type("long", signed=True)),
+            Field("__opaque", opaque_array(40)),
+        ])
+        pthread_condattr_type = install_struct("_opaque_pthread_condattr_t", [
+            Field("__sig", Type("long", signed=True)),
+            Field("__opaque", opaque_array(8)),
+        ])
+        pthread_once_type = install_struct("_opaque_pthread_once_t", [
+            Field("__sig", Type("long", signed=True)),
+            Field("__opaque", opaque_array(8)),
+        ])
+        pthread_rwlock_type = install_struct("_opaque_pthread_rwlock_t", [
+            Field("__sig", Type("long", signed=True)),
+            Field("__opaque", opaque_array(192)),
+        ])
+        pthread_rwlockattr_type = install_struct("_opaque_pthread_rwlockattr_t", [
+            Field("__sig", Type("long", signed=True)),
+            Field("__opaque", opaque_array(16)),
+        ])
+        pthread_thread_type = install_struct("_opaque_pthread_t", [
+            Field("__sig", Type("long", signed=True)),
+            Field("__cleanup_stack", pointer_to(Type("void"))),
+            Field("__opaque", opaque_array(8176)),
+        ])
+        self.typedefs[0]["pthread_attr_t"] = pthread_attr_type
+        self.typedefs[0]["pthread_mutexattr_t"] = pthread_mutexattr_type
+        self.typedefs[0]["pthread_mutex_t"] = pthread_mutex_type
+        self.typedefs[0]["pthread_cond_t"] = pthread_cond_type
+        self.typedefs[0]["pthread_condattr_t"] = pthread_condattr_type
+        self.typedefs[0]["pthread_once_t"] = pthread_once_type
+        self.typedefs[0]["pthread_rwlock_t"] = pthread_rwlock_type
+        self.typedefs[0]["pthread_rwlockattr_t"] = pthread_rwlockattr_type
+        self.typedefs[0]["pthread_t"] = pointer_to(pthread_thread_type)
+        self.typedefs[0]["pthread_key_t"] = Type("long", signed=False)
 
         self.tags[0]["timeval"] = self.typedefs[0]["timeval"]
         self.tags[0]["tm"] = self.typedefs[0]["tm"]
@@ -380,9 +429,21 @@ class Checker:
             "isxdigit": (int_type, [int_type], False), "isprint": (int_type, [int_type], False),
             "iscntrl": (int_type, [int_type], False), "ispunct": (int_type, [int_type], False),
             "isgraph": (int_type, [int_type], False),
-            "pthread_create": (int_type, None, True), "pthread_join": (int_type, None, True),
-            "pthread_mutex_init": (int_type, None, True), "pthread_mutex_destroy": (int_type, None, True),
-            "pthread_mutex_lock": (int_type, None, True), "pthread_mutex_unlock": (int_type, None, True),
+            "pthread_create": (int_type, [pointer_to(self.typedefs[0]["pthread_t"]),
+                                           pointer_to(self.typedefs[0]["pthread_attr_t"]),
+                                           pointer_to(function_type(void_ptr, [void_ptr], False)), void_ptr], False),
+            "pthread_join": (int_type, [self.typedefs[0]["pthread_t"], pointer_to(void_ptr)], False),
+            "pthread_mutex_init": (int_type, [pointer_to(self.typedefs[0]["pthread_mutex_t"]),
+                                               pointer_to(self.typedefs[0]["pthread_mutexattr_t"])], False),
+            "pthread_mutex_destroy": (int_type, [pointer_to(self.typedefs[0]["pthread_mutex_t"])], False),
+            "pthread_mutex_lock": (int_type, [pointer_to(self.typedefs[0]["pthread_mutex_t"])], False),
+            "pthread_mutex_trylock": (int_type, [pointer_to(self.typedefs[0]["pthread_mutex_t"])], False),
+            "pthread_mutex_unlock": (int_type, [pointer_to(self.typedefs[0]["pthread_mutex_t"])], False),
+            "pthread_mutexattr_init": (int_type, [pointer_to(self.typedefs[0]["pthread_mutexattr_t"])], False),
+            "pthread_mutexattr_settype": (int_type, [pointer_to(self.typedefs[0]["pthread_mutexattr_t"]), int_type], False),
+            "pthread_mutexattr_destroy": (int_type, [pointer_to(self.typedefs[0]["pthread_mutexattr_t"])], False),
+            "pthread_self": (self.typedefs[0]["pthread_t"], [], False),
+            "pthread_equal": (int_type, [self.typedefs[0]["pthread_t"], self.typedefs[0]["pthread_t"]], False),
         }
         signatures.update({
             "gettimeofday": (int_type, [pointer_to(self.typedefs[0]["timeval"]), void_ptr], False),

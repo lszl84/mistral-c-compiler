@@ -172,6 +172,15 @@ class Preprocessor:
         }.items():
             directive = f"{name}(value) value##{suffix}" if suffix else f"{name}(value) value"
             self.define_directive(directive, 1)
+        self.macros["_PTHREAD_MUTEX_SIG_init"] = self._object_macro(
+            "_PTHREAD_MUTEX_SIG_init", "0x32AAABA7")
+        self.macros["PTHREAD_MUTEX_INITIALIZER"] = self._object_macro(
+            "PTHREAD_MUTEX_INITIALIZER", "{_PTHREAD_MUTEX_SIG_init, {0}}")
+        for name, text in {
+            "PTHREAD_MUTEX_RECURSIVE": "2", "PTHREAD_CREATE_JOINABLE": "1",
+            "PTHREAD_CREATE_DETACHED": "2",
+        }.items():
+            self.macros[name] = self._object_macro(name, text)
         for name, value in {
             "__ATOMIC_RELAXED": "0", "__ATOMIC_CONSUME": "1", "__ATOMIC_ACQUIRE": "2",
             "__ATOMIC_RELEASE": "3", "__ATOMIC_ACQ_REL": "4", "__ATOMIC_SEQ_CST": "5",

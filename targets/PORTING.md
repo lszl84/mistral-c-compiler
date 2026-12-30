@@ -60,7 +60,7 @@ targets/build_cjson.sh
 build/cjson/cjson_test
 ```
 
-The complete test suite passes with 52 tests, including automated cJSON and
+The complete test suite passes with 53 tests, including automated cJSON and
 native semantics compile/link/run regression tests.  `tools/tcc_conformance.py`
 additionally runs the portable TinyCC execution corpus with per-test timeouts
 and expected-output comparisons.  The latest snapshot has 89 `RUN`, 20
@@ -103,9 +103,9 @@ threaded-resolver support are not claimed.
 
 The official SQLite 3.55.0 amalgamation is built with pycc by
 `targets/build_sqlite.sh`, including JSON.  The target uses standard malloc,
-POSIX locking, and `SQLITE_THREADSAFE=0`; it does not require Apple zone
-allocator or pthread support.  The smoke program creates and populates an
-in-memory table, executes a `SELECT`, and verifies the returned value 42.
-
-`sqlite3_close` and `sqlite3_close_v2` are both exercised by the smoke test.
-True VLA and pthread support remain separate milestones.
+POSIX locking, and `SQLITE_THREADSAFE=1` for pthread-backed thread safety.
+The smoke program creates and populates an in-memory table, executes a `SELECT`,
+and verifies the returned value 42.  Both `sqlite3_close` and
+`sqlite3_close_v2` are exercised by the smoke test.  A separate native pthread
+test covers mutex initialization, locking, thread creation, and joining.  True
+VLA support remains a separate milestone.

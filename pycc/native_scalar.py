@@ -328,6 +328,8 @@ class ScalarCompiler:
             "RTLD_LAZY": 0x1, "RTLD_NOW": 0x2, "RTLD_LOCAL": 0x4,
             "RTLD_GLOBAL": 0x8, "RTLD_NOLOAD": 0x10, "RTLD_NODELETE": 0x80,
             "RTLD_FIRST": 0x100, "_SC_PAGESIZE": 29, "_SC_PAGE_SIZE": 29,
+            "_PTHREAD_MUTEX_SIG_init": 0x32AAABA7, "PTHREAD_MUTEX_RECURSIVE": 2,
+            "PTHREAD_CREATE_JOINABLE": 1, "PTHREAD_CREATE_DETACHED": 2,
             "PROT_NONE": 0, "PROT_READ": 1, "PROT_WRITE": 2, "PROT_EXEC": 4,
             "MAP_SHARED": 1, "MAP_PRIVATE": 2, "MAP_FIXED": 0x10,
             "MAP_FILE": 0, "MAP_ANON": 0x1000, "MAP_ANONYMOUS": 0x1000,

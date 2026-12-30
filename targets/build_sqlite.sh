@@ -14,17 +14,17 @@ fi
 mkdir -p "$BUILD"
 cd "$ROOT"
 
-# Start with the core library, standard malloc, POSIX locking, and no pthread
-# dependency.  JSON remains enabled; these options do not remove SQL features.
+# Use standard malloc and POSIX locking with pthread-backed thread safety.
+# JSON and the other core SQL features remain enabled.
 python3 -m pycc "$SQLITE_DIR/sqlite3.c" -c \
     -I"$SQLITE_DIR" \
     -DSQLITE_WITHOUT_ZONEMALLOC \
-    -DSQLITE_THREADSAFE=0 \
+    -DSQLITE_THREADSAFE=1 \
     -DSQLITE_ENABLE_LOCKING_STYLE=0 \
     -o "$BUILD/sqlite3.o"
 
 python3 -m pycc "$ROOT/targets/sqlite_smoke.c" -c \
-    -I"$SQLITE_DIR" -o "$BUILD/sqlite_smoke.o"
+    -I"$SQLITE_DIR" -DSQLITE_THREADSAFE=1 -o "$BUILD/sqlite_smoke.o"
 
 SDK=${MACOSX_SDK:-$(xcrun --show-sdk-path)}
 if [ -f "$SDK/usr/lib/libSystem.tbd" ]; then
