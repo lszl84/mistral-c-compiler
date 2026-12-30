@@ -18,6 +18,7 @@ from .ast import Declaration, Expr, Field, FunctionDef, Init, Param, Program, St
 from .errors import CompileError, SourceLocation
 from .native import integer_value, load_immediate, u32
 from .native_object import MachOObject, ObjectSymbol, ObjectRelocation
+from .darwin_constants import ERRNO_CONSTANTS
 
 
 # Register numbers: x0..x30, sp/xzr = 31.
@@ -321,7 +322,19 @@ class ScalarCompiler:
             "EOF": -1, "EXIT_SUCCESS": 0, "EXIT_FAILURE": 1,
             "O_RDONLY": 0, "O_WRONLY": 1, "O_RDWR": 2,
             "O_CREAT": 0x200, "O_TRUNC": 0x400, "O_APPEND": 0x8,
+            "F_OK": 0, "X_OK": 1, "W_OK": 2, "R_OK": 4,
+            "F_GETLK": 7, "F_SETLK": 8, "F_SETLKW": 9,
+            "F_RDLCK": 1, "F_UNLCK": 2, "F_WRLCK": 3, "F_FULLFSYNC": 51,
+            "RTLD_LAZY": 0x1, "RTLD_NOW": 0x2, "RTLD_LOCAL": 0x4,
+            "RTLD_GLOBAL": 0x8, "RTLD_NOLOAD": 0x10, "RTLD_NODELETE": 0x80,
+            "RTLD_FIRST": 0x100, "_SC_PAGESIZE": 29, "_SC_PAGE_SIZE": 29,
+            "PROT_NONE": 0, "PROT_READ": 1, "PROT_WRITE": 2, "PROT_EXEC": 4,
+            "MAP_SHARED": 1, "MAP_PRIVATE": 2, "MAP_FIXED": 0x10,
+            "MAP_FILE": 0, "MAP_ANON": 0x1000, "MAP_ANONYMOUS": 0x1000,
+            "MAP_FAILED": -1, "FILENAME_MAX": 1024,
+            "PATH_MAX": 1024, "MAXPATHLEN": 1024,
         }
+        self.integer_constants.update(ERRNO_CONSTANTS)
         self.double_constants = {
             "DBL_MAX": float.fromhex("0x1.fffffffffffffp+1023"),
             "DBL_MIN": float.fromhex("0x1.0p-1022"),
@@ -674,6 +687,46 @@ class ScalarCompiler:
             elif child.value is not None or child.children:
                 self.initialize_data_child(target, child, base + offset)
 
+    def data_address(self, expression: Expr) -> tuple[str, int] | None:
+        """Resolve a static symbol plus a constant byte offset, if possible."""
+        if expression.kind == "name":
+            name = expression.value
+            object_symbol = self.global_symbols.get(name)
+            if object_symbol is not None:
+                return object_symbol.name, 0
+            symbol = expression.extra.get("symbol")
+            if (symbol is not None and symbol.kind == "function") or \
+                    name in self.functions or name in self.external_declarations:
+                return "_" + name, 0
+            return None
+        if expression.kind == "subscript":
+            base, index = expression.children
+            index_value = self.native_integer(index)
+            if index_value is None:
+                return None
+            base_type = self.resolve_type(base.extra.get("type") or
+                                          self.global_types.get(base.value))
+            if base_type is None or base_type.kind != "array":
+                return None
+            base_address = self.data_address(base)
+            if base_address is None:
+                return None
+            symbol, offset = base_address
+            return symbol, offset + index_value * self.type_size(base_type.element)
+        if expression.kind == "member" and not expression.extra.get("arrow"):
+            base = expression.children[0]
+            base_type = self.resolve_type(base.extra.get("type") or
+                                          self.global_types.get(base.value))
+            if base_type is None or base_type.kind not in {"struct", "union"}:
+                return None
+            base_address = self.data_address(base)
+            if base_address is None:
+                return None
+            field_offset, _ = self.field_info(base_type, expression.value)
+            symbol, offset = base_address
+            return symbol, offset + field_offset
+        return None
+
     def initialize_data_child(self, typ: Type, child, base: int) -> None:
         plan = getattr(child, "extra", {}).get("flat_initializer")
         if plan is not None:
@@ -689,17 +742,13 @@ class ScalarCompiler:
         if child.value is None:
             return
         value = child.value
-        if value.kind == "unary" and value.value == "&" and value.children[0].kind == "name":
-            target_name = value.children[0].value
-            object_symbol = self.global_symbols.get(target_name)
-            if object_symbol is not None:
-                self.data_relocations.append(ObjectRelocation(base, object_symbol.name,
-                                                              "unsigned", "data"))
-                return
-            target_symbol = value.children[0].extra.get("symbol")
-            if (target_symbol is not None and target_symbol.kind == "function") or \
-                    target_name in self.functions or target_name in self.external_declarations:
-                self.data_relocations.append(ObjectRelocation(base, "_" + target_name,
+        if value.kind == "unary" and value.value == "&":
+            address = self.data_address(value.children[0])
+            if address is not None:
+                symbol, offset = address
+                if offset:
+                    self.data[base:base + 8] = offset.to_bytes(8, "little")
+                self.data_relocations.append(ObjectRelocation(base, symbol,
                                                               "unsigned", "data"))
                 return
         if value.kind == "name":
@@ -864,6 +913,15 @@ class ScalarCompiler:
                     self.data_symbols.append(symbol)
                     self.global_symbols[name] = symbol
                 self.global_types[name] = typ
+                continue
+            existing = self.global_symbols.get(name)
+            if existing is not None and not existing.undefined:
+                # A tentative definition may be followed by an initialized
+                # definition of the same object.  Reuse its storage instead of
+                # emitting a duplicate Mach-O symbol and data allocation.
+                self.global_types[name] = typ
+                if initializer is not None:
+                    self.initialize_data_child(typ, initializer, existing.offset)
                 continue
             size = self.type_size(typ)
             alignment = self.type_alignment(typ)
@@ -1324,15 +1382,27 @@ class ScalarCompiler:
         nodes: list[Stmt] = []
 
         def collect(node: Stmt) -> None:
+            if node.kind == "switch":
+                return
             if node.kind in {"case", "default"}:
                 nodes.append(node)
                 child = node.children[1] if node.kind == "case" else node.children[0]
-                if isinstance(child, Stmt) and child.kind in {"case", "default"}:
+                if isinstance(child, Stmt):
                     collect(child)
             elif node.kind == "block":
                 for child in node.children:
                     if isinstance(child, Stmt):
                         collect(child)
+            elif node.kind == "if":
+                for child in node.children[1:]:
+                    if isinstance(child, Stmt):
+                        collect(child)
+            elif node.kind == "while":
+                collect(node.children[1])
+            elif node.kind == "do":
+                collect(node.children[0])
+            elif node.kind == "for":
+                collect(node.children[3])
             elif node.kind == "label" and node.children:
                 collect(node.children[0])
 
@@ -1865,6 +1935,10 @@ class ScalarCompiler:
             return self.type_alignment(expression.value)
         if kind == "alignof":
             return self.type_alignment(expression.children[0].extra.get("type"))
+        if kind == "offsetof":
+            offset, _ = self.field_info(expression.extra["type_name"],
+                                        expression.extra["member"])
+            return offset
         if kind == "name":
             symbol = expression.extra.get("symbol")
             if symbol is None and self.checker is not None:

@@ -17,6 +17,7 @@ import sys
 from typing import Iterable
 
 from .errors import CompileError, Diagnostic, SourceLocation
+from .darwin_constants import ERRNO_CONSTANTS
 from .lexer import Lexer, Token
 
 
@@ -135,6 +136,17 @@ class Preprocessor:
             "FIONBIO": "0x8004667e", "FIONREAD": "0x4004667f",
             "O_NONBLOCK": "0x00000004", "O_CLOEXEC": "0x01000000",
             "F_DUPFD": "0", "F_GETFD": "1", "F_SETFD": "2", "F_GETFL": "3",
+            "F_OK": "0", "X_OK": "1", "W_OK": "2", "R_OK": "4",
+            "F_GETLK": "7", "F_SETLK": "8", "F_SETLKW": "9",
+            "F_RDLCK": "1", "F_UNLCK": "2", "F_WRLCK": "3", "F_FULLFSYNC": "51",
+            "RTLD_LAZY": "0x1", "RTLD_NOW": "0x2", "RTLD_LOCAL": "0x4",
+            "RTLD_GLOBAL": "0x8", "RTLD_NOLOAD": "0x10", "RTLD_NODELETE": "0x80",
+            "RTLD_FIRST": "0x100", "_SC_PAGESIZE": "29", "_SC_PAGE_SIZE": "29",
+            "PROT_NONE": "0x0", "PROT_READ": "0x1", "PROT_WRITE": "0x2", "PROT_EXEC": "0x4",
+            "MAP_SHARED": "0x0001", "MAP_PRIVATE": "0x0002", "MAP_FIXED": "0x0010",
+            "MAP_FILE": "0x0000", "MAP_ANON": "0x1000", "MAP_ANONYMOUS": "0x1000",
+            "MAP_FAILED": "((void *)-1)", "FILENAME_MAX": "1024",
+            "PATH_MAX": "1024", "MAXPATHLEN": "1024",
             "F_SETFL": "4", "F_GETOWN": "5", "F_SETOWN": "6", "FD_CLOEXEC": "1",
             "MSG_NOSIGNAL": "0x80000", "TCP_NODELAY": "0x01", "FD_SETSIZE": "1024",
             "S_IRUSR": "0400", "S_IWUSR": "0200", "S_IXUSR": "0100",
@@ -146,10 +158,13 @@ class Preprocessor:
             "IPPROTO_IP": "0", "IPPROTO_TCP": "6", "IPPROTO_UDP": "17", "SOL_TCP": "6",
         }.items():
             self.macros[name] = self._object_macro(name, text)
+        for name, value in ERRNO_CONSTANTS.items():
+            self.macros[name] = self._object_macro(name, str(value))
         self.define_directive("va_start(ap, last) __builtin_va_start(ap, last)", 1)
         self.define_directive("va_end(ap) __builtin_va_end(ap)", 1)
         self.define_directive("va_arg(ap, type) __builtin_va_arg(ap, type)", 1)
         self.define_directive("va_copy(dest, src) __builtin_va_copy(dest, src)", 1)
+        self.define_directive("signbit(X) ((X)<0 || ((X)==0 && 1.0/(X)<0))", 1)
         for name, suffix in {
             "INT8_C": "", "UINT8_C": "", "INT16_C": "", "UINT16_C": "",
             "INT32_C": "", "UINT32_C": "U", "INT64_C": "L", "UINT64_C": "UL",

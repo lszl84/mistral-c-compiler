@@ -135,6 +135,12 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_switch_and_goto(self):
         self.compile_and_run("native_switch_goto.c", 4)
 
+    def test_nested_switch_labels(self):
+        self.compile_and_run("native_nested_switch.c", 0)
+
+    def test_static_data_addresses(self):
+        self.compile_and_run("native_data_address.c", 0)
+
     def test_arithmetic_operators(self):
         self.compile_and_run("native_operators.c", 121)
 
