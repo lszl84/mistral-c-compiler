@@ -150,6 +150,13 @@ class Preprocessor:
         self.define_directive("va_end(ap) __builtin_va_end(ap)", 1)
         self.define_directive("va_arg(ap, type) __builtin_va_arg(ap, type)", 1)
         self.define_directive("va_copy(dest, src) __builtin_va_copy(dest, src)", 1)
+        for name, suffix in {
+            "INT8_C": "", "UINT8_C": "", "INT16_C": "", "UINT16_C": "",
+            "INT32_C": "", "UINT32_C": "U", "INT64_C": "L", "UINT64_C": "UL",
+            "INTMAX_C": "L", "UINTMAX_C": "UL",
+        }.items():
+            directive = f"{name}(value) value##{suffix}" if suffix else f"{name}(value) value"
+            self.define_directive(directive, 1)
         for name, value in {
             "__ATOMIC_RELAXED": "0", "__ATOMIC_CONSUME": "1", "__ATOMIC_ACQUIRE": "2",
             "__ATOMIC_RELEASE": "3", "__ATOMIC_ACQ_REL": "4", "__ATOMIC_SEQ_CST": "5",
