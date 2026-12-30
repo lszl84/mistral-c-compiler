@@ -774,8 +774,26 @@ class Checker:
             return len(initializer.children)
         return None
 
+    def check_array_length_expressions(self, typ: Type | None, seen=None) -> None:
+        if seen is None:
+            seen = set()
+        typ = self.resolve_type(typ)
+        if typ is None or id(typ) in seen:
+            return
+        seen.add(id(typ))
+        if typ.kind == "array":
+            if typ.length is not None:
+                self.check_expr(typ.length)
+            self.check_array_length_expressions(typ.element, seen)
+        elif typ.kind == "pointer":
+            self.check_array_length_expressions(typ.element, seen)
+        elif typ.kind in {"struct", "union"}:
+            for field in typ.fields or []:
+                self.check_array_length_expressions(field.type, seen)
+
     def check_declaration(self, declaration: Declaration, global_scope: bool = False) -> None:
         base = self.resolve_type(declaration.spec.base)
+        self.check_array_length_expressions(base)
         enum_definition = declaration.spec.base.kind == "enum" and declaration.spec.base.values is not None
         if not declaration.declarators:
             if base and base.kind in {"struct", "union", "enum"} and base.name:
@@ -793,6 +811,7 @@ class Checker:
             typ = self.resolve_type(declarator.resolved_type)
             if typ is None:
                 typ = self.resolve_type(base)
+            self.check_array_length_expressions(typ)
             if typ.kind == "array" and typ.length is None and initializer is not None and \
                     not self.initializer_needs_cursor(initializer, typ):
                 if typ.element is not None and typ.element.kind in {"struct", "union", "array"} and \

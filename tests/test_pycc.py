@@ -108,6 +108,9 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_macro_expansion_and_stack(self):
         self.compile_and_run("native_macros.c", 0)
 
+    def test_sizeof_array_lengths(self):
+        self.compile_and_run("native_array_length_sizeof.c", 0)
+
     def test_extern_array_redeclaration(self):
         self.compile_and_run("native_extern_array.c", 0)
 
