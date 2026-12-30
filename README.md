@@ -151,11 +151,23 @@ that the returned value is 42.
 
 The target uses standard malloc, POSIX locking, and `SQLITE_THREADSAFE=1`
 for pthread-backed thread safety.  Both `sqlite3_close` and
-`sqlite3_close_v2` are exercised by the smoke test.  True VLA support remains
-a separate compiler milestone.
+`sqlite3_close_v2` are exercised by the smoke test.  Native VLA regressions
+cover runtime sizing, scoped cleanup, and control flow.
 
 ```sh
 targets/build_sqlite.sh
+```
+
+## nginx 1.30.9 — minimal non-TLS build and HTTP smoke test
+
+`targets/build_nginx.sh` builds the official nginx 1.30.9 source outside the
+repository with pycc and `ld`.  It generates the Darwin configuration using the
+pycc-only wrapper in `targets/nginx_pycc_cc.py`, disables PCRE, rewrite, gzip,
+TLS, and other optional dependencies, and verifies a loopback static-file HTTP
+request.  The executable is written to `build/nginx/nginx`.
+
+```sh
+targets/build_nginx.sh
 ```
 
 ## TCC conformance corpus
@@ -195,7 +207,7 @@ Native tests compile and run programs using only pycc and the standard linker.
 
 ## Project porting status
 
-`targets/PORTING.md` records the successful native cJSON, zlib, and libpng build
-and test runs, plus reduced libcurl and full-CLI build/version checks and a
-loopback HTTP round trip.  TLS, IPv6, and threaded-resolver support are not
-claimed.
+`targets/PORTING.md` records the successful native cJSON, zlib, libpng, reduced
+libcurl/CLI, SQLite, and nginx build and test runs.  nginx uses a minimal
+non-TLS configuration and passes a loopback HTTP round trip; TLS, PCRE, and gzip
+support are not claimed for that target.

@@ -42,8 +42,9 @@ BUILTIN_TYPEDEFS = {
     "pthread_mutex_t", "pthread_mutexattr_t", "pthread_cond_t",
     "pthread_condattr_t", "pthread_rwlock_t", "pthread_key_t", "pthread_once_t",
     "wchar_t", "wint_t", "mbstate_t", "fpos_t", "div_t", "ldiv_t", "lldiv_t",
-    "sigset_t", "siginfo_t", "ucontext_t", "regmatch_t", "regex_t", "DIR",
-    "glob_t", "wordexp_t", "pthread_attr_t", "pthread_barrier_t", "sem_t",
+    "clockid_t", "sigset_t", "siginfo_t", "ucontext_t", "regmatch_t", "regex_t", "DIR",
+    "sig_atomic_t", "in_addr_t", "in_port_t", "rlim_t", "u_char", "u_short",
+    "u_int", "u_long", "caddr_t", "glob_t", "wordexp_t", "pthread_attr_t", "pthread_barrier_t", "sem_t",
     "aio_addr", "aio_cb", "stat", "timespec", "timeval", "timezone",
     "jmp_buf", "sigjmp_buf", "fd_set",
 }
@@ -812,6 +813,10 @@ class Parser:
                 if not self.peek(kind="IDENT"):
                     self.error("expected member name in offsetof", self.tokens[self.i])
                 member = self.take().value
+                while self.accept("."):
+                    if not self.peek(kind="IDENT"):
+                        self.error("expected member name in offsetof", self.tokens[self.i])
+                    member += "." + self.take().value
                 self.expect(")")
                 return self.expr("offsetof", tok=tok, type_name=type_value, member=member)
             return self.expr("name", tok.value, tok=tok)

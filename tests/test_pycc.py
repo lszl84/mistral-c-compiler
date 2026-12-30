@@ -114,6 +114,9 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_vla_abi_and_control_flow(self):
         self.compile_and_run("native_vla_abi.c", 0)
 
+    def test_nginx_compatibility_regressions(self):
+        self.compile_and_run("native_nginx_compat.c", 0)
+
     def test_macro_expansion_and_stack(self):
         self.compile_and_run("native_macros.c", 0)
 

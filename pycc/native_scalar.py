@@ -18,7 +18,7 @@ from .ast import Declaration, Expr, Field, FunctionDef, Init, Param, Program, St
 from .errors import CompileError, SourceLocation
 from .native import integer_value, load_immediate, u32
 from .native_object import MachOObject, ObjectSymbol, ObjectRelocation
-from .darwin_constants import ERRNO_CONSTANTS
+from .darwin_constants import ERRNO_CONSTANTS, POSIX_CONSTANTS
 
 
 # Register numbers: x0..x30, sp/xzr = 31.
@@ -308,6 +308,8 @@ class ScalarCompiler:
         self.current_vla_size_names: dict[str, int] = {}
         self.current_vla_suffix_slots: dict[int, list[int]] = {}
         self.current_vla_suffix_names: dict[str, list[int]] = {}
+        self.current_symbol_static: dict[int, ObjectSymbol] = {}
+        self.current_static_symbols_by_name: dict[str, ObjectSymbol] = {}
         self.functions: dict[str, FunctionDef] = {}
         self.external_declarations: set[str] = set()
         self.atomic_stub_names: set[str] = set()
@@ -355,6 +357,7 @@ class ScalarCompiler:
             "PATH_MAX": 1024, "MAXPATHLEN": 1024,
         }
         self.integer_constants.update(ERRNO_CONSTANTS)
+        self.integer_constants.update(POSIX_CONSTANTS)
         self.double_constants = {
             "DBL_MAX": float.fromhex("0x1.fffffffffffffp+1023"),
             "DBL_MIN": float.fromhex("0x1.0p-1022"),
@@ -592,6 +595,7 @@ class ScalarCompiler:
         self.current_vla_size_names = {}
         self.current_vla_suffix_slots = {}
         self.current_vla_suffix_names = {}
+        self.current_static_symbols_by_name = {}
         offset = 0
 
         def add(name: str | None, typ: Type | None, node=None, aggregate: bool = False) -> None:
@@ -649,6 +653,7 @@ class ScalarCompiler:
                                   external=True, data=True)
             self.data_symbols.append(symbol)
             static_symbols[name] = symbol
+            self.current_static_symbols_by_name[name] = symbol
             types[name] = typ
             symbol = getattr(node, "symbol", None)
             key = id(symbol) if symbol is not None else id(node)
@@ -780,10 +785,15 @@ class ScalarCompiler:
         """Resolve a static symbol plus a constant byte offset, if possible."""
         if expression.kind == "name":
             name = expression.value
+            symbol = expression.extra.get("symbol")
+            static_symbol = self.current_symbol_static.get(id(symbol)) if symbol is not None else None
+            if static_symbol is None and symbol is None:
+                static_symbol = self.current_static_symbols_by_name.get(name)
+            if static_symbol is not None:
+                return static_symbol.name, 0
             object_symbol = self.global_symbols.get(name)
             if object_symbol is not None:
                 return object_symbol.name, 0
-            symbol = expression.extra.get("symbol")
             if (symbol is not None and symbol.kind == "function") or \
                     name in self.functions or name in self.external_declarations:
                 return "_" + name, 0
@@ -814,6 +824,24 @@ class ScalarCompiler:
             field_offset, _ = self.field_info(base_type, expression.value)
             symbol, offset = base_address
             return symbol, offset + field_offset
+        if expression.kind == "binary" and expression.value in {"+", "-"}:
+            left, right = expression.children
+            left_address = self.data_address(left)
+            if left_address is not None:
+                index = self.native_integer(right)
+                element = self.pointer_element(left)
+                if index is not None and element is not None:
+                    symbol, offset = left_address
+                    delta = index * self.type_size(element)
+                    return symbol, offset + delta if expression.value == "+" else offset - delta
+            if expression.value == "+":
+                right_address = self.data_address(right)
+                if right_address is not None:
+                    index = self.native_integer(left)
+                    element = self.pointer_element(right)
+                    if index is not None and element is not None:
+                        symbol, offset = right_address
+                        return symbol, offset + index * self.type_size(element)
         return None
 
     def initialize_data_child(self, typ: Type, child, base: int) -> None:
@@ -831,6 +859,22 @@ class ScalarCompiler:
         if child.value is None:
             return
         value = child.value
+        if value.kind == "cast" and value.children:
+            # Constant casts do not change the storage represented by the
+            # initializer (notably (u_char *)"text" in nginx command tables).
+            self.initialize_data_child(typ, Init(value=value.children[0],
+                                                line=child.line, column=child.column), base)
+            return
+        if value.kind == "binary":
+            address = self.data_address(value)
+            target_type = self.resolve_type(typ)
+            if address is not None and target_type is not None and target_type.kind in {"pointer", "array", "function"}:
+                symbol, offset = address
+                if offset:
+                    self.data[base:base + 8] = offset.to_bytes(8, "little")
+                self.data_relocations.append(ObjectRelocation(base, symbol,
+                                                              "unsigned", "data"))
+                return
         if value.kind == "unary" and value.value == "&":
             address = self.data_address(value.children[0])
             if address is not None:
@@ -844,6 +888,13 @@ class ScalarCompiler:
             symbol = value.extra.get("symbol")
             target_type = self.resolve_type(typ)
             address_valued = target_type is not None and target_type.kind in {"pointer", "array", "function"}
+            static_symbol = self.current_symbol_static.get(id(symbol)) if symbol is not None else None
+            if static_symbol is None and symbol is None:
+                static_symbol = self.current_static_symbols_by_name.get(value.value)
+            if address_valued and static_symbol is not None:
+                self.data_relocations.append(ObjectRelocation(base, static_symbol.name,
+                                                              "unsigned", "data"))
+                return
             object_symbol = self.global_symbols.get(value.value)
             if address_valued and object_symbol is not None:
                 self.data_relocations.append(ObjectRelocation(base, object_symbol.name,
@@ -1959,6 +2010,11 @@ class ScalarCompiler:
 
     # ---- expression generation -----------------------------------------
     def field_info(self, typ: Type | None, name: str) -> tuple[int, Type]:
+        if "." in name:
+            first, rest = name.split(".", 1)
+            offset, nested_type = self.field_info(typ, first)
+            nested_offset, result_type = self.field_info(nested_type, rest)
+            return offset + nested_offset, result_type
         typ = self.resolve_type(typ)
         if typ is not None and typ.kind == "pointer":
             typ = self.resolve_type(typ.element)
@@ -1982,8 +2038,9 @@ class ScalarCompiler:
         if kind == "name":
             symbol = expression.extra.get("symbol")
             if (symbol is not None and symbol.kind == "function") or \
-                    expression.value in self.functions or expression.value in self.external_declarations or \
-                    expression.value in self.atomic_stub_names:
+                    (symbol is None and (expression.value in self.functions or
+                                         expression.value in self.external_declarations or
+                                         expression.value in self.atomic_stub_names)):
                 self.emit_function_address(expression.value)
                 return
             key = id(symbol) if symbol is not None else None

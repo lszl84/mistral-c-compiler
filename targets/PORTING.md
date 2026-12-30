@@ -24,13 +24,16 @@ The backend supports the constructs needed by cJSON, including:
 - chained aggregate designators, wide string literals, `_Alignas`, type queries,
   qualified parameters, and single-threaded atomic builtins;
 - Mach-O symbols and text/data relocations, including over-aligned data and
-  dynamically aligned stack frames.
+  dynamically aligned stack frames;
+- variable-length arrays with runtime sizing, scoped stack cleanup, and
+  control-flow-aware restoration;
+- pthread-based synchronization and Darwin/POSIX declarations used by large
+  native projects.
 
 Unsupported constructs produce explicit diagnostics rather than being delegated
-to another compiler.  The backend remains bounded: variable-length arrays,
-pthread-based atomic tests, GNU assembly and most GNU extensions, complete
-system-header parsing, every floating-point type, and every aggregate ABI case
-remain outside the claimed scope.
+to another compiler.  The backend remains bounded: GNU assembly and most GNU
+extensions, complete system-header parsing, every floating-point type, and every
+aggregate ABI case remain outside the claimed scope.
 
 ## Verified native programs
 
@@ -60,18 +63,13 @@ targets/build_cjson.sh
 build/cjson/cjson_test
 ```
 
-The complete test suite passes with 53 tests, including automated cJSON and
-native semantics compile/link/run regression tests.  `tools/tcc_conformance.py`
+The complete test suite passes with 56 tests, including automated cJSON, native
+semantics, VLA, and compatibility regressions.  `tools/tcc_conformance.py`
 additionally runs the portable TinyCC execution corpus with per-test timeouts
-and expected-output comparisons.  The latest snapshot has 89 `RUN`, 20
-`COMPILE_ERROR`, and 3 `OUTPUT_MISMATCH` results.  The mismatches are the
-bounds-checker instrumentation test, an out-of-range floating-to-integer
-conversion (undefined or implementation-defined by ISO C), and TCC's
-non-ISO signed promotion of wide unsigned bit-fields.  The positive
-`125_atomic_misc` variants also pass individually; its default invocation has
-no selected `main` and is not a runtime test.  Remaining compile errors are
-principally VLAs, pthread-dependent atomics, GNU assembly/driver-specific
-tests, and diagnostic-variant tests.
+and expected-output comparisons.  The latest snapshot has 95 `RUN`, 14
+`COMPILE_ERROR`, and 3 `OUTPUT_MISMATCH` results.  All TinyCC VLA cases pass.
+The remaining failures are principally GNU/driver-specific tests, two semantic
+conversion/promotion mismatches, and the bounds-checker instrumentation test.
 
 ## zlib — built and tested successfully
 
@@ -107,5 +105,21 @@ POSIX locking, and `SQLITE_THREADSAFE=1` for pthread-backed thread safety.
 The smoke program creates and populates an in-memory table, executes a `SELECT`,
 and verifies the returned value 42.  Both `sqlite3_close` and
 `sqlite3_close_v2` are exercised by the smoke test.  A separate native pthread
-test covers mutex initialization, locking, thread creation, and joining.  True
-VLA support remains a separate milestone.
+test covers mutex initialization, locking, thread creation, and joining.  Native
+VLA regressions cover runtime sizing, scoped cleanup, and control flow.
+
+## nginx 1.30.9 — minimal non-TLS native build and HTTP smoke test
+
+The official nginx 1.30.9 source archive is kept outside the repository at
+`../nginx-1.30.9` (SHA-256
+`ac9d2bdee6da1f98e12eedf25775048dab2ca2253a4979f54f0402eaaf414039`).
+`targets/build_nginx.sh` downloads and verifies it when necessary, generates the
+Darwin configuration with `targets/nginx_pycc_cc.py`, compiles the generated
+source list with pycc, and links with `ld`.  PCRE, rewrite, gzip, TLS, and other
+optional dependencies are disabled.  The resulting `build/nginx/nginx` reports
+nginx 1.30.9, passes `nginx -t`, and serves a static file in a loopback HTTP
+round trip using the kqueue event method.
+
+```sh
+targets/build_nginx.sh
+```

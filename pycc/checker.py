@@ -9,6 +9,7 @@ from .ast import (Declaration, Expr, Field, FunctionDef, Init, Param, Program,
                   Stmt, Type)
 from .errors import CompileError, SourceLocation
 from .initializer import InitializerFlattener
+from .darwin_constants import POSIX_CONSTANTS
 from .parser import decl_name
 
 
@@ -106,10 +107,27 @@ class Checker:
             Field("tv_sec", Type("long", signed=True)),
             Field("tv_usec", Type("int", signed=True)),
         ], definition=True)
+        install_timeval = self.typedefs[0]["timeval"]
+        self.tags[0]["timeval"] = install_timeval
+        itimerval_type = Type("struct", name="itimerval", fields=[
+            Field("it_interval", install_timeval),
+            Field("it_value", install_timeval),
+        ], definition=True)
+        self.typedefs[0]["itimerval"] = itimerval_type
+        self.tags[0]["itimerval"] = itimerval_type
         sigset_type = Type("int", signed=False)
         self.typedefs[0]["sigset_t"] = sigset_type
+        sigaction_handler_type = function_type(Type("void"), [Type("int", signed=True)], False)
+        sigaction_sigaction_type = function_type(Type("void"), [
+            Type("int", signed=True), pointer_to(self.typedefs[0]["siginfo_t"]),
+            pointer_to(Type("void")),
+        ], False)
+        sigaction_union = Type("union", name="__sigaction_u", fields=[
+            Field("__sa_handler", pointer_to(sigaction_handler_type)),
+            Field("__sa_sigaction", pointer_to(sigaction_sigaction_type)),
+        ], definition=True)
         sigaction_type = Type("struct", name="sigaction", fields=[
-            Field("sa_handler", pointer_to(Type("void"))),
+            Field("__sigaction_u", sigaction_union),
             Field("sa_mask", sigset_type),
             Field("sa_flags", Type("int", signed=True)),
         ], definition=True)
@@ -125,6 +143,7 @@ class Checker:
             self.typedefs[0][name] = Type("long", signed=True)
         self.typedefs[0].update({
             "pid_t": Type("int", signed=True),
+            "clockid_t": Type("int", signed=True),
             "mode_t": Type("short", signed=False),
             "dev_t": Type("int", signed=True),
             "nlink_t": Type("short", signed=False),
@@ -132,6 +151,15 @@ class Checker:
             "gid_t": Type("int", signed=False),
             "socklen_t": Type("int", signed=False),
             "sa_family_t": Type("char", signed=False),
+            "sig_atomic_t": Type("int", signed=True),
+            "in_addr_t": Type("int", signed=False),
+            "in_port_t": Type("short", signed=False),
+            "rlim_t": Type("long", signed=False),
+            "u_char": Type("char", signed=False),
+            "u_short": Type("short", signed=False),
+            "u_int": Type("int", signed=False),
+            "u_long": Type("long", signed=False),
+            "caddr_t": pointer_to(Type("char")),
         })
         for name in ("int_least8_t", "int_fast8_t"):
             self.typedefs[0][name] = Type("char", signed=True)
@@ -151,6 +179,19 @@ class Checker:
         def opaque_array(size: int) -> Type:
             return Type("array", element=Type("char"), length=Expr("constant", str(size)))
 
+        install_struct("siginfo_t", [
+            Field("si_signo", Type("int", signed=True)),
+            Field("si_errno", Type("int", signed=True)),
+            Field("si_code", Type("int", signed=True)),
+            Field("si_pid", self.typedefs[0]["pid_t"]),
+            Field("si_uid", self.typedefs[0]["uid_t"]),
+            Field("si_status", Type("int", signed=True)),
+            Field("si_addr", pointer_to(Type("void"))),
+            Field("si_value", Type("long", signed=False)),
+            Field("si_band", Type("long", signed=True)),
+            Field("__pad", Type("array", element=Type("long", signed=False),
+                                length=Expr("constant", "7"))),
+        ])
         pthread_attr_type = install_struct("_opaque_pthread_attr_t", [
             Field("__sig", Type("long", signed=True)),
             Field("__opaque", opaque_array(56)),
@@ -226,6 +267,40 @@ class Checker:
             Field("st_qspare", Type("array", element=Type("long", signed=True),
                                       length=Expr("constant", "2"))),
         ])
+        install_struct("kevent", [
+            Field("ident", Type("long", signed=False)),
+            Field("filter", Type("short", signed=True)),
+            Field("flags", Type("short", signed=False)),
+            Field("fflags", Type("int", signed=False)),
+            Field("data", Type("long", signed=True)),
+            Field("udata", pointer_to(Type("void"))),
+        ])
+        install_struct("rlimit", [
+            Field("rlim_cur", self.typedefs[0]["rlim_t"]),
+            Field("rlim_max", self.typedefs[0]["rlim_t"]),
+        ])
+        install_struct("dirent", [
+            Field("d_ino", Type("long", signed=False)),
+            Field("d_seekoff", Type("long", signed=False)),
+            Field("d_reclen", Type("short", signed=False)),
+            Field("d_namlen", Type("short", signed=False)),
+            Field("d_type", Type("char", signed=False)),
+            Field("d_name", Type("array", element=Type("char"),
+                                 length=Expr("constant", "1024"))),
+        ])
+        install_struct("glob_t", [
+            Field("gl_pathc", Type("long", signed=False)),
+            Field("gl_matchc", Type("int", signed=True)),
+            Field("gl_offs", Type("long", signed=False)),
+            Field("gl_flags", Type("int", signed=True)),
+            Field("gl_pathv", pointer_to(pointer_to(Type("char")))),
+            Field("gl_errfunc", pointer_to(Type("void"))),
+            Field("gl_closedir", pointer_to(Type("void"))),
+            Field("gl_readdir", pointer_to(Type("void"))),
+            Field("gl_opendir", pointer_to(Type("void"))),
+            Field("gl_lstat", pointer_to(Type("void"))),
+            Field("gl_stat", pointer_to(Type("void"))),
+        ])
         install_struct("flock", [
             Field("l_start", self.typedefs[0]["off_t"]),
             Field("l_len", self.typedefs[0]["off_t"]),
@@ -288,9 +363,65 @@ class Checker:
             Field("h_length", Type("int", signed=True)),
             Field("h_addr_list", pointer_to(pointer_to(Type("char")))),
         ])
+        install_struct("passwd", [
+            Field("pw_name", pointer_to(Type("char"))),
+            Field("pw_passwd", pointer_to(Type("char"))),
+            Field("pw_uid", self.typedefs[0]["uid_t"]),
+            Field("pw_gid", self.typedefs[0]["gid_t"]),
+            Field("pw_gecos", pointer_to(Type("char"))),
+            Field("pw_dir", pointer_to(Type("char"))),
+            Field("pw_shell", pointer_to(Type("char"))),
+        ])
+        install_struct("group", [
+            Field("gr_name", pointer_to(Type("char"))),
+            Field("gr_passwd", pointer_to(Type("char"))),
+            Field("gr_gid", self.typedefs[0]["gid_t"]),
+            Field("gr_mem", pointer_to(pointer_to(Type("char")))),
+        ])
+        install_struct("linger", [
+            Field("l_onoff", Type("int", signed=True)),
+            Field("l_linger", Type("int", signed=True)),
+        ])
+        install_struct("sockaddr_un", [
+            Field("sun_len", Type("char", signed=False)),
+            Field("sun_family", self.typedefs[0]["sa_family_t"]),
+            Field("sun_path", Type("array", element=Type("char"),
+                                   length=Expr("constant", "104"))),
+        ])
+        in6_addr_type = install_struct("in6_addr", [
+            Field("s6_addr", Type("array", element=Type("char", signed=False),
+                                  length=Expr("constant", "16"))),
+        ])
+        install_struct("sockaddr_in6", [
+            Field("sin6_len", Type("char", signed=False)),
+            Field("sin6_family", self.typedefs[0]["sa_family_t"]),
+            Field("sin6_port", self.typedefs[0]["in_port_t"]),
+            Field("sin6_flowinfo", Type("int", signed=False)),
+            Field("sin6_addr", in6_addr_type),
+            Field("sin6_scope_id", Type("int", signed=False)),
+        ])
         install_struct("fd_set", [
             Field("fds_bits", Type("array", element=Type("int", signed=True),
                                     length=Expr("constant", "32"))),
+        ])
+        install_struct("iovec", [
+            Field("iov_base", pointer_to(Type("void"))),
+            Field("iov_len", Type("long", signed=False)),
+        ])
+        install_struct("cmsghdr", [
+            Field("cmsg_len", self.typedefs[0]["socklen_t"]),
+            Field("cmsg_level", Type("int", signed=True)),
+            Field("cmsg_type", Type("int", signed=True)),
+        ])
+        iovec_type = self.tags[0]["iovec"]
+        install_struct("msghdr", [
+            Field("msg_name", pointer_to(Type("void"))),
+            Field("msg_namelen", self.typedefs[0]["socklen_t"]),
+            Field("msg_iov", pointer_to(iovec_type)),
+            Field("msg_iovlen", Type("int", signed=True)),
+            Field("msg_control", pointer_to(Type("void"))),
+            Field("msg_controllen", self.typedefs[0]["socklen_t"]),
+            Field("msg_flags", Type("int", signed=True)),
         ])
         install_struct("pollfd", [
             Field("fd", Type("int", signed=True)),
@@ -359,6 +490,7 @@ class Checker:
             "getc": (int_type, [void_ptr], False),
             "fileno": (int_type, [void_ptr], False), "fdopen": (void_ptr, [int_type, char_ptr], False),
             "open": (int_type, [char_ptr, int_type], True), "close": (int_type, [int_type], False),
+            "dup": (int_type, [int_type], False), "dup2": (int_type, [int_type, int_type], False),
             "read": (long_type, [int_type, void_ptr, ulong_type], False),
             "write": (long_type, [int_type, void_ptr, ulong_type], False),
             "access": (int_type, [char_ptr, int_type], False),
@@ -368,18 +500,35 @@ class Checker:
             "pwrite": (long_type, [int_type, void_ptr, ulong_type, long_type], False),
             "pwrite64": (long_type, [int_type, void_ptr, ulong_type, long_type], False),
             "fchmod": (int_type, [int_type, self.typedefs[0]["mode_t"]], False),
+            "chmod": (int_type, [char_ptr, self.typedefs[0]["mode_t"]], False),
+            "chown": (int_type, [char_ptr, self.typedefs[0]["uid_t"], self.typedefs[0]["gid_t"]], False),
+            "lchown": (int_type, [char_ptr, self.typedefs[0]["uid_t"], self.typedefs[0]["gid_t"]], False),
             "posix_fallocate": (int_type, [int_type, long_type, long_type], False),
             "rmdir": (int_type, [char_ptr], False),
             "fchown": (int_type, [int_type, self.typedefs[0]["uid_t"], self.typedefs[0]["gid_t"]], False),
             "geteuid": (self.typedefs[0]["uid_t"], [], False),
+            "umask": (self.typedefs[0]["mode_t"], [self.typedefs[0]["mode_t"]], False),
+            "chdir": (int_type, [char_ptr], False),
             "getpid": (self.typedefs[0]["pid_t"], [], False),
+            "setpriority": (int_type, [int_type, int_type, int_type], False),
+            "getpriority": (int_type, [int_type, int_type], False),
             "getppid": (self.typedefs[0]["pid_t"], [], False),
             "getuid": (self.typedefs[0]["uid_t"], [], False),
+            "getpwnam": (pointer_to(self.tags[0]["passwd"]), [char_ptr], False),
+            "getgrnam": (pointer_to(self.tags[0]["group"]), [char_ptr], False),
             "getgid": (self.typedefs[0]["gid_t"], [], False),
             "getegid": (self.typedefs[0]["gid_t"], [], False),
+            "setgid": (int_type, [self.typedefs[0]["gid_t"]], False),
+            "setuid": (int_type, [self.typedefs[0]["uid_t"]], False),
+            "setegid": (int_type, [self.typedefs[0]["gid_t"]], False),
+            "seteuid": (int_type, [self.typedefs[0]["uid_t"]], False),
+            "getgroups": (int_type, [int_type, pointer_to(self.typedefs[0]["gid_t"])], False),
+            "setgroups": (int_type, [int_type, pointer_to(self.typedefs[0]["gid_t"])], False),
+            "initgroups": (int_type, [char_ptr, self.typedefs[0]["gid_t"]], False),
             "mmap": (void_ptr, [void_ptr, ulong_type, int_type, int_type, int_type, long_type], False),
             "munmap": (int_type, [void_ptr, ulong_type], False),
             "readlink": (long_type, [char_ptr, char_ptr, ulong_type], False),
+            "realpath": (char_ptr, [char_ptr, char_ptr], False),
             "lseek": (long_type, [int_type, long_type, int_type], False),
             "ftruncate": (int_type, [int_type, long_type], False),
             "fsync": (int_type, [int_type], False),
@@ -408,6 +557,10 @@ class Checker:
             "log": (double_type, [double_type], False), "log10": (double_type, [double_type], False),
             "floor": (double_type, [double_type], False), "ceil": (double_type, [double_type], False),
             "time": (long_type, [pointer_to(long_type)], False),
+            "mktime": (long_type, [pointer_to(self.typedefs[0]["tm"])], False),
+            "localtime_r": (pointer_to(self.typedefs[0]["tm"]), [pointer_to(long_type), pointer_to(self.typedefs[0]["tm"])], False),
+            "gmtime_r": (pointer_to(self.typedefs[0]["tm"]), [pointer_to(long_type), pointer_to(self.typedefs[0]["tm"])], False),
+            "clock_gettime": (int_type, [int_type, pointer_to(self.tags[0]["timespec"])], False),
             "localtime": (pointer_to(self.typedefs[0]["tm"]), [pointer_to(long_type)], False),
             "gmtime": (pointer_to(self.typedefs[0]["tm"]), [pointer_to(long_type)], False),
             "setjmp": (int_type, [void_ptr], False), "_setjmp": (int_type, [void_ptr], False),
@@ -416,11 +569,35 @@ class Checker:
             "siglongjmp": (void, [void_ptr, int_type], False),
             "sigemptyset": (int_type, [pointer_to(sigset_type)], False),
             "sigaction": (int_type, [int_type, pointer_to(sigaction_type), pointer_to(sigaction_type)], False),
+            "setitimer": (int_type, [int_type, pointer_to(itimerval_type), pointer_to(itimerval_type)], False),
+            "getitimer": (int_type, [int_type, pointer_to(itimerval_type)], False),
+            "sigaddset": (int_type, [pointer_to(sigset_type), int_type], False),
+            "sigdelset": (int_type, [pointer_to(sigset_type), int_type], False),
+            "sigismember": (int_type, [pointer_to(sigset_type), int_type], False),
+            "sigfillset": (int_type, [pointer_to(sigset_type)], False),
+            "sigprocmask": (int_type, [int_type, pointer_to(sigset_type), pointer_to(sigset_type)], False),
+            "kill": (int_type, [self.typedefs[0]["pid_t"], int_type], False),
+            "raise": (int_type, [int_type], False),
+            "siginterrupt": (int_type, [int_type, int_type], False),
+            "sigpending": (int_type, [pointer_to(sigset_type)], False),
+            "sigsuspend": (int_type, [pointer_to(sigset_type)], False),
+            "killpg": (int_type, [self.typedefs[0]["pid_t"], int_type], False),
+            "waitpid": (self.typedefs[0]["pid_t"], [self.typedefs[0]["pid_t"], pointer_to(int_type), int_type], False),
+            "wait": (self.typedefs[0]["pid_t"], [pointer_to(int_type)], False),
+            "wait4": (self.typedefs[0]["pid_t"], [self.typedefs[0]["pid_t"], pointer_to(int_type), int_type, void_ptr], False),
+            "fork": (self.typedefs[0]["pid_t"], [], False),
+            "execve": (int_type, [char_ptr, pointer_to(pointer_to(Type("char"))), pointer_to(pointer_to(Type("char")))], False),
+            "execv": (int_type, [char_ptr, pointer_to(pointer_to(Type("char")))], False),
+            "setpgid": (int_type, [self.typedefs[0]["pid_t"], self.typedefs[0]["pid_t"]], False),
+            "setsid": (self.typedefs[0]["pid_t"], [], False),
+            "getpgid": (self.typedefs[0]["pid_t"], [self.typedefs[0]["pid_t"]], False),
+            "getpgrp": (self.typedefs[0]["pid_t"], [], False),
             "signal": (void_ptr, [int_type, void_ptr], False),
             "clock": (long_type, [], False), "difftime": (double_type, [long_type, long_type], False),
             "qsort": (void, [void_ptr, ulong_type, ulong_type, pointer_to(function_type(int_type, [void_ptr, void_ptr], False))], False),
             "bsearch": (void_ptr, [void_ptr, void_ptr, ulong_type, ulong_type, pointer_to(function_type(int_type, [void_ptr, void_ptr], False))], False),
             "rand": (int_type, [], False), "srand": (void, [Type("int", signed=False)], False),
+            "random": (long_type, [], False), "srandom": (void, [Type("int", signed=False)], False),
             "abs": (int_type, [int_type], False), "labs": (long_type, [long_type], False),
             "tolower": (int_type, [int_type], False), "toupper": (int_type, [int_type], False),
             "isspace": (int_type, [int_type], False), "isdigit": (int_type, [int_type], False),
@@ -449,6 +626,9 @@ class Checker:
             "gettimeofday": (int_type, [pointer_to(self.typedefs[0]["timeval"]), void_ptr], False),
             "gethostname": (int_type, [char_ptr, ulong_type], False),
             "sysconf": (long_type, [int_type], False),
+            "getpagesize": (int_type, [], False),
+            "getrlimit": (int_type, [int_type, pointer_to(self.tags[0]["rlimit"])], False),
+            "setrlimit": (int_type, [int_type, pointer_to(self.tags[0]["rlimit"])], False),
             "nanosleep": (int_type, [pointer_to(self.tags[0]["timespec"]), pointer_to(self.tags[0]["timespec"])], False),
             "usleep": (int_type, [Type("int", signed=False)], False),
             "sleep": (Type("int", signed=False), [Type("int", signed=False)], False),
@@ -464,12 +644,19 @@ class Checker:
             "dlsym": (void_ptr, [void_ptr, char_ptr], False),
             "dlclose": (int_type, [void_ptr], False),
             "dlerror": (char_ptr, [], False),
+            "sysctlbyname": (int_type, [char_ptr, void_ptr, pointer_to(ulong_type), void_ptr, ulong_type], False),
+            "OSAtomicCompareAndSwap32Barrier": (int_type, [int_type, int_type, pointer_to(int_type)], False),
+            "OSAtomicCompareAndSwap64Barrier": (int_type, [long_type, long_type, pointer_to(long_type)], False),
+            "OSAtomicAdd32": (int_type, [int_type, pointer_to(int_type)], False),
+            "OSAtomicAdd64": (long_type, [long_type, pointer_to(long_type)], False),
+            "OSMemoryBarrier": (void, [], False),
             "gethostbyname": (pointer_to(self.tags[0]["hostent"]), [char_ptr], False),
             "gethostbyaddr": (pointer_to(self.tags[0]["hostent"]), [void_ptr, self.typedefs[0]["socklen_t"], int_type], False),
             "accept": (int_type, [int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
             "bind": (int_type, [int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
             "connect": (int_type, [int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
             "listen": (int_type, [int_type, int_type], False),
+            "shutdown": (int_type, [int_type, int_type], False),
             "fcntl": (int_type, [int_type, int_type], True),
             "fstat": (int_type, [int_type, pointer_to(self.tags[0]["stat"])], False),
             "statfs": (int_type, [char_ptr, pointer_to(self.tags[0]["statfs"])], False),
@@ -480,18 +667,33 @@ class Checker:
             "getsockname": (int_type, [int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
             "recv": (long_type, [int_type, void_ptr, ulong_type, int_type], False),
             "send": (long_type, [int_type, void_ptr, ulong_type, int_type], False),
+            "readv": (long_type, [int_type, pointer_to(self.tags[0]["iovec"]), int_type], False),
+            "writev": (long_type, [int_type, pointer_to(self.tags[0]["iovec"]), int_type], False),
+            "sendmsg": (long_type, [int_type, pointer_to(self.tags[0]["msghdr"]), int_type], False),
+            "recvmsg": (long_type, [int_type, pointer_to(self.tags[0]["msghdr"]), int_type], False),
             "recvfrom": (long_type, [int_type, void_ptr, ulong_type, int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
             "sendto": (long_type, [int_type, void_ptr, ulong_type, int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
             "setsockopt": (int_type, [int_type, int_type, int_type, void_ptr, self.typedefs[0]["socklen_t"]], False),
-            "getsockopt": (int_type, [int_type, int_type, int_type, void_ptr, self.typedefs[0]["socklen_t"]], False),
+            "getsockopt": (int_type, [int_type, int_type, int_type, void_ptr, pointer_to(self.typedefs[0]["socklen_t"])], False),
             "socket": (int_type, [int_type, int_type, int_type], False),
             "select": (int_type, [int_type, pointer_to(self.tags[0]["fd_set"]), pointer_to(self.tags[0]["fd_set"]), pointer_to(self.tags[0]["fd_set"]), pointer_to(self.typedefs[0]["timeval"])], False),
             "strftime": (ulong_type, [char_ptr, ulong_type, char_ptr, pointer_to(self.typedefs[0]["tm"])], False),
             "unlink": (int_type, [char_ptr], False),
+            "opendir": (pointer_to(self.typedefs[0]["DIR"]), [char_ptr], False),
+            "fdopendir": (pointer_to(self.typedefs[0]["DIR"]), [int_type], False),
+            "readdir": (pointer_to(self.tags[0]["dirent"]), [pointer_to(self.typedefs[0]["DIR"])], False),
+            "closedir": (int_type, [pointer_to(self.typedefs[0]["DIR"])], False),
+            "rewinddir": (void, [pointer_to(self.typedefs[0]["DIR"])], False),
             "mkdir": (int_type, [char_ptr, self.typedefs[0]["mode_t"]], False),
+            "glob": (int_type, [char_ptr, int_type, void_ptr, pointer_to(self.typedefs[0]["glob_t"])], False),
+            "globfree": (void, [pointer_to(self.typedefs[0]["glob_t"])], False),
             "isatty": (int_type, [int_type], False),
             "socketpair": (int_type, [int_type, int_type, int_type, pointer_to(int_type)], False),
             "poll": (int_type, [pointer_to(self.tags[0]["pollfd"]), ulong_type, int_type], False),
+            "kqueue": (int_type, [], False),
+            "kevent": (int_type, [int_type, pointer_to(self.tags[0]["kevent"]), int_type,
+                                  pointer_to(self.tags[0]["kevent"]), int_type,
+                                  pointer_to(self.tags[0]["timespec"])], False),
         })
         for name, (result, params, variadic) in signatures.items():
             self.scopes[0][name] = Symbol(name, function_type(result, params, variadic,
@@ -530,12 +732,15 @@ class Checker:
         self.scopes[0]["errno"] = Symbol("errno", int_type, "variable")
         for name in ("optind", "opterr", "optopt", "daylight"):
             self.scopes[0][name] = Symbol(name, int_type, "variable")
-        for name in ("optarg", "tzname", "environ"):
-            self.scopes[0][name] = Symbol(name, char_ptr, "variable")
+        self.scopes[0]["optarg"] = Symbol("optarg", char_ptr, "variable")
+        for name in ("tzname", "environ"):
+            self.scopes[0][name] = Symbol(name, pointer_to(char_ptr), "variable")
         self.scopes[0]["timezone"] = Symbol("timezone", long_type, "variable")
         for name, value in {"EXIT_SUCCESS": 0, "EXIT_FAILURE": 1, "EOF": -1,
                             "SEEK_SET": 0, "SEEK_CUR": 1, "SEEK_END": 2,
                             "RAND_MAX": 2147483647}.items():
+            self.scopes[0][name] = Symbol(name, int_type, "enum_constant", value)
+        for name, value in POSIX_CONSTANTS.items():
             self.scopes[0][name] = Symbol(name, int_type, "enum_constant", value)
 
     # ---- scopes and types ---------------------------------------------

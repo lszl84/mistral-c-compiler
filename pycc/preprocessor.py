@@ -17,7 +17,7 @@ import sys
 from typing import Iterable
 
 from .errors import CompileError, Diagnostic, SourceLocation
-from .darwin_constants import ERRNO_CONSTANTS
+from .darwin_constants import ERRNO_CONSTANTS, POSIX_CONSTANTS
 from .lexer import Lexer, Token
 
 
@@ -160,10 +160,50 @@ class Preprocessor:
             self.macros[name] = self._object_macro(name, text)
         for name, value in ERRNO_CONSTANTS.items():
             self.macros[name] = self._object_macro(name, str(value))
+        for name, value in POSIX_CONSTANTS.items():
+            self.macros[name] = self._object_macro(name, str(value))
+        self.macros["sa_handler"] = self._object_macro("sa_handler", "__sigaction_u.__sa_handler")
+        self.macros["sa_sigaction"] = self._object_macro("sa_sigaction", "__sigaction_u.__sa_sigaction")
         self.define_directive("va_start(ap, last) __builtin_va_start(ap, last)", 1)
         self.define_directive("va_end(ap) __builtin_va_end(ap)", 1)
         self.define_directive("va_arg(ap, type) __builtin_va_arg(ap, type)", 1)
         self.define_directive("va_copy(dest, src) __builtin_va_copy(dest, src)", 1)
+        self.define_directive(
+            "IN6_IS_ADDR_V4MAPPED(a) ((a)->s6_addr[0] == 0 && (a)->s6_addr[1] == 0 && "
+            "(a)->s6_addr[2] == 0 && (a)->s6_addr[3] == 0 && (a)->s6_addr[4] == 0 && "
+            "(a)->s6_addr[5] == 0 && (a)->s6_addr[6] == 0 && (a)->s6_addr[7] == 0 && "
+            "(a)->s6_addr[8] == 0 && (a)->s6_addr[9] == 0 && (a)->s6_addr[10] == 0xff && "
+            "(a)->s6_addr[11] == 0xff)", 1)
+        self.define_directive(
+            "IN6_IS_ADDR_UNSPECIFIED(a) (((a)->s6_addr[0] | (a)->s6_addr[1] | "
+            "(a)->s6_addr[2] | (a)->s6_addr[3] | (a)->s6_addr[4] | (a)->s6_addr[5] | "
+            "(a)->s6_addr[6] | (a)->s6_addr[7] | (a)->s6_addr[8] | (a)->s6_addr[9] | "
+            "(a)->s6_addr[10] | (a)->s6_addr[11] | (a)->s6_addr[12] | (a)->s6_addr[13] | "
+            "(a)->s6_addr[14] | (a)->s6_addr[15]) == 0)", 1)
+        self.define_directive("_W_INT(w) (w)", 1)
+        self.define_directive("WTERMSIG(x) ((x) & 127)", 1)
+        self.define_directive("WEXITSTATUS(x) (((x) >> 8) & 0xff)", 1)
+        self.define_directive("WSTOPSIG(x) ((x) >> 8)", 1)
+        self.define_directive("WIFEXITED(x) (((x) & 127) == 0)", 1)
+        self.define_directive("WIFSIGNALED(x) (((x) & 127) != 0 && ((x) & 127) != 127)", 1)
+        self.define_directive("WIFSTOPPED(x) (((x) & 127) == 127 && ((x) >> 8) != 0x13)", 1)
+        self.define_directive("WIFCONTINUED(x) (((x) & 127) == 127 && ((x) >> 8) == 0x13)", 1)
+        self.define_directive("WCOREDUMP(x) ((x) & 0x80)", 1)
+        self.define_directive("CMSG_SPACE(l) (12 + (((l) + 3) & ~3))", 1)
+        self.define_directive("CMSG_LEN(l) (12 + (l))", 1)
+        self.define_directive("CMSG_DATA(cmsg) ((unsigned char *)(cmsg) + 12)", 1)
+        self.define_directive(
+            "CMSG_FIRSTHDR(mhdr) ((mhdr)->msg_controllen >= 12 ? "
+            "(struct cmsghdr *)(mhdr)->msg_control : (struct cmsghdr *)0)", 1)
+        self.define_directive(
+            "CMSG_NXTHDR(mhdr, cmsg) ((char *)(cmsg) == (char *)0 ? CMSG_FIRSTHDR(mhdr) : "
+            "((((unsigned char *)(cmsg) + (((cmsg)->cmsg_len + 3) & ~3) + 12) > "
+            "((unsigned char *)(mhdr)->msg_control + (mhdr)->msg_controllen)) ? "
+            "(struct cmsghdr *)0 : (struct cmsghdr *)(void *)((unsigned char *)(cmsg) + "
+            "(((cmsg)->cmsg_len + 3) & ~3))))", 1)
+        self.define_directive(
+            "EV_SET(kevp, a, b, c, d, e, f) ((kevp)->ident = (a), (kevp)->filter = (b), "
+            "(kevp)->flags = (c), (kevp)->fflags = (d), (kevp)->data = (e), (kevp)->udata = (f))", 1)
         self.define_directive("signbit(X) ((X)<0 || ((X)==0 && 1.0/(X)<0))", 1)
         for name, suffix in {
             "INT8_C": "", "UINT8_C": "", "INT16_C": "", "UINT16_C": "",
