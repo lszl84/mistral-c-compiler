@@ -23,6 +23,7 @@ from .darwin_constants import ERRNO_CONSTANTS
 
 # Register numbers: x0..x30, sp/xzr = 31.
 SP = 31
+FP = 20
 XZR = 31
 LR = 30
 
@@ -269,7 +270,17 @@ class FunctionContext:
         self.dynamic_frame = False
         self.va_stack_offset = 0
         self.aggregate_return_slot: int | None = None
+        self.original_fp_slot: int | None = None
+        self.use_fp = False
         self.hidden_ptr_slot: int | None = None
+        self.vla_blocks: list[list[int]] = []
+        self.continue_depths: list[int] = []
+        self.break_depths: list[int] = []
+        self.label_vla_slots: dict[str, set[int]] = {}
+        self.vla_size_slots = dict(compiler.current_vla_size_slots)
+        self.vla_size_names = dict(compiler.current_vla_size_names)
+        self.vla_suffix_slots = {key: list(value) for key, value in compiler.current_vla_suffix_slots.items()}
+        self.vla_suffix_names = {key: list(value) for key, value in compiler.current_vla_suffix_names.items()}
 
     def alloc_temp(self, count: int = 1) -> int:
         if self.temp_depth + count > 32:
@@ -290,6 +301,13 @@ class ScalarCompiler:
         self.program = program
         self.filename = filename
         self.builder = CodeBuilder()
+        self.frame_reg = SP
+        self.current_vla_symbols: set[int] = set()
+        self.current_vla_names: set[str] = set()
+        self.current_vla_size_slots: dict[int, int] = {}
+        self.current_vla_size_names: dict[str, int] = {}
+        self.current_vla_suffix_slots: dict[int, list[int]] = {}
+        self.current_vla_suffix_names: dict[str, list[int]] = {}
         self.functions: dict[str, FunctionDef] = {}
         self.external_declarations: set[str] = set()
         self.atomic_stub_names: set[str] = set()
@@ -489,6 +507,55 @@ class ScalarCompiler:
         base_type = base.extra.get("type") or context.types.get(base.value)
         return self.bitfield_info(base_type, expression.value)
 
+    def is_vla_type(self, typ: Type | None) -> bool:
+        typ = self.resolve_type(typ)
+        if typ is None or typ.kind != "array" or typ.length is None:
+            return False
+        try:
+            constant = self.native_integer(typ.length)
+        except CompileError:
+            constant = None
+        if constant is None:
+            return True
+        return self.is_vla_type(typ.element)
+
+    def vla_dimensions(self, typ: Type | None) -> int:
+        count = 0
+        typ = self.resolve_type(typ)
+        while typ is not None and typ.kind == "array":
+            count += 1
+            typ = self.resolve_type(typ.element)
+        return count
+
+    def vla_expression_location(self, context: FunctionContext, expression: Expr):
+        """Return (symbol key, name, subscript depth) for a VLA object chain."""
+        if expression.kind == "name":
+            symbol = expression.extra.get("symbol")
+            if symbol is None and self.checker is not None:
+                symbol = self.checker.lookup(expression.value)
+            key = id(symbol) if symbol is not None else None
+            name = expression.value
+            if key in context.vla_suffix_slots or name in context.vla_suffix_names:
+                return key, name, 0
+        elif expression.kind == "subscript" and expression.children:
+            location = self.vla_expression_location(context, expression.children[0])
+            if location is not None:
+                key, name, depth = location
+                return key, name, depth + 1
+        return None
+
+    def vla_suffix_slot(self, context: FunctionContext, expression: Expr,
+                        element: bool = False) -> int | None:
+        location = self.vla_expression_location(context, expression)
+        if location is None:
+            return None
+        key, name, depth = location
+        slots = context.vla_suffix_slots.get(key, context.vla_suffix_names.get(name))
+        index = depth + 1 if element else depth
+        if slots is not None and index < len(slots):
+            return slots[index]
+        return None
+
     def type_size(self, typ: Type | None) -> int:
         typ = self.resolve_type(typ)
         if typ is None:
@@ -519,6 +586,12 @@ class ScalarCompiler:
         self.current_symbol_types: dict[int, Type] = {}
         self.current_symbol_static: dict[int, ObjectSymbol] = {}
         self.current_reference_params: set[int] = set()
+        self.current_vla_symbols = set()
+        self.current_vla_names = set()
+        self.current_vla_size_slots = {}
+        self.current_vla_size_names = {}
+        self.current_vla_suffix_slots = {}
+        self.current_vla_suffix_names = {}
         offset = 0
 
         def add(name: str | None, typ: Type | None, node=None, aggregate: bool = False) -> None:
@@ -529,7 +602,10 @@ class ScalarCompiler:
                 self.error("native backend currently supports scalar parameters and aggregate locals only", node)
             typ = self.resolve_type(typ)
             aggregate = typ is not None and typ.kind in {"struct", "union", "array"}
+            vla = self.is_vla_type(typ)
             alignment = self.type_alignment(typ) if aggregate or typ.alignment is not None else 8
+            if vla:
+                alignment = max(8, alignment)
             offset = self.align(offset, alignment)
             symbol = getattr(node, "symbol", None)
             key = id(symbol) if symbol is not None else id(node)
@@ -537,7 +613,18 @@ class ScalarCompiler:
             self.current_symbol_types[key] = typ
             slots[name] = offset
             types[name] = typ
-            offset += self.type_size(typ) if aggregate else 8
+            if vla:
+                suffix_count = self.vla_dimensions(typ) + 1
+                suffix_slots = [offset + 16 + index * 8 for index in range(suffix_count)]
+                self.current_vla_symbols.add(key)
+                self.current_vla_names.add(name)
+                self.current_vla_size_slots[key] = offset + 8
+                self.current_vla_size_names[name] = offset + 8
+                self.current_vla_suffix_slots[key] = suffix_slots
+                self.current_vla_suffix_names[name] = suffix_slots
+                offset += 16 + suffix_count * 8
+            else:
+                offset += self.type_size(typ) if aggregate else 8
 
         for param in function.params:
             add(param.name, param.type, param, aggregate=True)
@@ -1066,6 +1153,8 @@ class ScalarCompiler:
 
     def emit_function(self, function: FunctionDef) -> None:
         slots, local_types, local_bytes, static_symbols = self.collect_locals(function)
+        use_fp = bool(self.current_vla_symbols)
+        self.frame_reg = FP if use_fp else SP
         function_type = self.resolve_type(function.declarator.resolved_type)
         function_return_type = self.resolve_type(function_type.return_type if function_type is not None else function.return_type)
         large_return = (function_return_type is not None and function_return_type.kind in {"struct", "union"} and
@@ -1084,7 +1173,16 @@ class ScalarCompiler:
         stack_alignment = max(stack_alignment, self.max_aggregate_return_alignment)
         dynamic_frame = stack_alignment > 16
         original_sp_slot = None
-        if dynamic_frame:
+        original_fp_slot = None
+        if use_fp:
+            if va_entry_slot is not None:
+                original_sp_slot = va_entry_slot
+            else:
+                original_sp_slot = self.align(local_bytes, 8)
+                local_bytes = original_sp_slot + 8
+            original_fp_slot = self.align(local_bytes, 8)
+            local_bytes = original_fp_slot + 8
+        elif dynamic_frame:
             if va_entry_slot is not None:
                 original_sp_slot = va_entry_slot
             else:
@@ -1114,6 +1212,8 @@ class ScalarCompiler:
         context.aggregate_return_slot = aggregate_return_slot
         context.hidden_ptr_slot = hidden_ptr_slot
         context.original_sp_slot = original_sp_slot
+        context.original_fp_slot = original_fp_slot
+        context.use_fp = use_fp
         context.lr_slot = lr_slot
         context.dynamic_frame = dynamic_frame
         context.symbol_slots = self.current_symbol_slots
@@ -1121,7 +1221,24 @@ class ScalarCompiler:
         context.symbol_static = self.current_symbol_static
         context.reference_params = self.current_reference_params
         self.builder.label("func_" + function.name)
-        if dynamic_frame:
+        if use_fp:
+            # Keep the entry SP and caller FP in registers while establishing
+            # a stable FP for fixed frame slots.  VLAs may move SP repeatedly.
+            self.builder.emit(add_imm(9, SP, 0))
+            self.builder.emit(add_imm(10, FP, 0))
+            self.emit_stack_sub(frame_size)
+            if dynamic_frame:
+                self.builder.emit_many(load_immediate(11, ~(stack_alignment - 1)))
+                self.builder.emit(add_imm(12, SP, 0))
+                self.builder.emit(and_reg(12, 12, 11))
+                self.builder.emit(add_imm(SP, 12, 0))
+            self.builder.emit(add_imm(FP, SP, 0))
+            self.builder.emit(str_reg(9, FP, original_sp_slot))
+            self.builder.emit(str_reg(10, FP, original_fp_slot))
+            self.builder.emit(str_reg(LR, FP, lr_slot))
+            if va_entry_slot is not None and va_entry_slot != original_sp_slot:
+                self.builder.emit(str_reg(9, FP, va_entry_slot))
+        elif dynamic_frame:
             # Preserve the incoming SP, allocate the frame, then round SP down
             # to the required alignment.  x10 retains the original value while
             # x9/x11 are used for the alignment operation.
@@ -1143,7 +1260,9 @@ class ScalarCompiler:
             if va_entry_slot is not None:
                 self.builder.emit(str_reg(9, SP, va_entry_slot))
         if hidden_ptr_slot is not None:
-            self.builder.emit(str_reg(8, SP, hidden_ptr_slot))
+            self.builder.emit(str_reg(8, self.frame_reg, hidden_ptr_slot))
+        if use_fp and va_entry_slot is not None:
+            self.builder.emit(ldr(9, FP, va_entry_slot))
         integer_argument = 0
         double_argument = 0
         stack_offset = 0
@@ -1162,49 +1281,50 @@ class ScalarCompiler:
                 if integer_argument + registers_needed <= 8:
                     for chunk in range(registers_needed):
                         if param.name:
-                            self.builder.emit(str_reg(integer_argument, SP, param_slot + chunk * 8))
+                            self.builder.emit(str_reg(integer_argument, self.frame_reg, param_slot + chunk * 8))
                         integer_argument += 1
                 else:
                     if param.name:
                         for chunk in range(registers_needed):
                             self.builder.emit(ldr(0, 9, stack_offset + chunk * 8))
-                            self.builder.emit(str_reg(0, SP, param_slot + chunk * 8))
+                            self.builder.emit(str_reg(0, self.frame_reg, param_slot + chunk * 8))
                     stack_offset += aggregate_size
                 continue
             if self.is_float_type(param_type):
                 if double_argument < 8:
                     if param.name:
                         self.builder.emit(fmov_w_from_s(0, double_argument))
-                        self.builder.emit(store_w(0, SP, param_slot))
+                        self.builder.emit(store_w(0, self.frame_reg, param_slot))
                     double_argument += 1
                 else:
                     if param.name:
                         self.builder.emit(load_w(0, 9, stack_offset))
-                        self.builder.emit(store_w(0, SP, param_slot))
+                        self.builder.emit(store_w(0, self.frame_reg, param_slot))
                     stack_offset += 4
                 continue
             if self.is_floating_type(param_type):
                 if double_argument < 8:
                     if param.name:
                         self.builder.emit(fmov_x_from_d(0, double_argument))
-                        self.builder.emit(str_reg(0, SP, param_slot))
+                        self.builder.emit(str_reg(0, self.frame_reg, param_slot))
                     double_argument += 1
                 else:
                     if param.name:
                         self.builder.emit(ldr(0, 9, stack_offset))
-                        self.builder.emit(str_reg(0, SP, param_slot))
+                        self.builder.emit(str_reg(0, self.frame_reg, param_slot))
                     stack_offset += 8
             else:
                 if integer_argument < 8:
                     if param.name:
-                        self.builder.emit(str_reg(integer_argument, SP, param_slot))
+                        self.builder.emit(str_reg(integer_argument, self.frame_reg, param_slot))
                     integer_argument += 1
                 else:
                     if param.name:
                         self.builder.emit(ldr(0, 9, stack_offset))
-                        self.builder.emit(str_reg(0, SP, param_slot))
+                        self.builder.emit(str_reg(0, self.frame_reg, param_slot))
                     stack_offset += 8
         context.va_stack_offset = stack_offset
+        context.label_vla_slots = self.collect_vla_label_slots(function.body, context)
         self.emit_statement(context, function.body)
         # Falling off a non-void function is undefined C behavior; returning zero
         # is a deterministic backend choice for this subset.
@@ -1215,7 +1335,7 @@ class ScalarCompiler:
         if return_type is not None and return_type.kind in {"struct", "union"} and self.type_size(return_type) == 16:
             self.builder.emit_many(load_immediate(1, 0))
         if return_type is not None and return_type.kind in {"struct", "union"} and self.type_size(return_type) > 16:
-            self.builder.emit(ldr(0, SP, context.hidden_ptr_slot))
+            self.builder.emit(ldr(0, self.frame_reg, context.hidden_ptr_slot))
         self.emit_epilogue(context)
 
     def emit_stack_sub(self, size: int) -> None:
@@ -1233,7 +1353,13 @@ class ScalarCompiler:
             self.builder.emit(add_imm(SP, SP, size))
 
     def emit_epilogue(self, context: FunctionContext) -> None:
-        if context.dynamic_frame:
+        if context.use_fp:
+            self.builder.emit(ldr(LR, FP, context.lr_slot))
+            self.builder.emit(ldr(9, FP, context.original_sp_slot))
+            self.builder.emit(ldr(10, FP, context.original_fp_slot))
+            self.builder.emit(add_imm(FP, 10, 0))
+            self.builder.emit(add_imm(SP, 9, 0))
+        elif context.dynamic_frame:
             self.builder.emit(ldr(LR, SP, context.lr_slot))
             self.builder.emit(ldr(9, SP, context.original_sp_slot))
             self.builder.emit(add_imm(SP, 9, 0))
@@ -1241,6 +1367,83 @@ class ScalarCompiler:
             self.builder.emit(ldr(LR, SP, context.frame_size - 8))
             self.emit_stack_add(context.frame_size)
         self.builder.emit(0xD65F03C0)
+
+    def collect_vla_label_slots(self, body: Stmt, context: FunctionContext) -> dict[str, set[int]]:
+        """Record the VLA allocations live at each C label.
+
+        This is a lexical prepass, so forward gotos have the same information as
+        backward gotos.  The actual cleanup at a goto uses the allocations active
+        in the current emission scope and subtracts those live at the target.
+        """
+        from .parser import decl_name
+        result: dict[str, set[int]] = {}
+        scopes: list[list[int]] = []
+
+        def active() -> set[int]:
+            return {slot for scope in scopes for slot in scope}
+
+        def declaration(node: Declaration) -> None:
+            if "typedef" in node.spec.storage or "static" in node.spec.storage:
+                return
+            for declarator in node.declarators:
+                name = decl_name(declarator)
+                symbol = getattr(declarator, "symbol", None)
+                key = id(symbol) if symbol is not None else None
+                slot = context.vla_size_slots.get(key, context.vla_size_names.get(name))
+                if slot is not None:
+                    scopes[-1].append(slot)
+
+        def visit(node: Stmt) -> None:
+            kind = node.kind
+            if kind == "block":
+                scopes.append([])
+                for child in node.children:
+                    if isinstance(child, Declaration):
+                        declaration(child)
+                    else:
+                        visit(child)
+                scopes.pop()
+                return
+            if kind == "label":
+                result[node.extra["label"]] = active()
+                if node.children:
+                    visit(node.children[0])
+                return
+            if kind == "for":
+                init, _, _, body = node.children
+                if isinstance(init, Declaration):
+                    scopes.append([])
+                    declaration(init)
+                    visit(body)
+                    scopes.pop()
+                else:
+                    visit(body)
+                return
+            if kind in {"while", "do"}:
+                visit(node.children[1] if kind == "while" else node.children[0])
+                return
+            if kind == "if":
+                for child in node.children[1:]:
+                    visit(child)
+                return
+            if kind == "switch":
+                visit(node.children[1])
+                return
+            if kind in {"case", "default"} and node.children:
+                child = node.children[1] if kind == "case" else node.children[0]
+                if isinstance(child, Declaration):
+                    declaration(child)
+                elif isinstance(child, Stmt):
+                    visit(child)
+
+        visit(body)
+        return result
+
+    def emit_goto_cleanup(self, context: FunctionContext, label: str) -> None:
+        target_slots = context.label_vla_slots.get(label, set())
+        current_slots = [slot for scope in context.vla_blocks for slot in scope]
+        cleanup = [slot for slot in current_slots if slot not in target_slots]
+        self.emit_vla_cleanup(context, cleanup)
 
     def emit_statement(self, context: FunctionContext, statement: Stmt) -> None:
         kind = statement.kind
@@ -1251,11 +1454,14 @@ class ScalarCompiler:
             self.emit_expr(context, statement.children[0])
             return
         if kind == "block":
+            context.vla_blocks.append([])
             for child in statement.children:
                 if isinstance(child, Declaration):
                     self.emit_declaration(context, child)
                 else:
                     self.emit_statement(context, child)
+            size_slots = context.vla_blocks.pop()
+            self.emit_vla_cleanup(context, size_slots)
             return
         if kind == "return":
             return_type = self.resolve_type(context.function.return_type)
@@ -1268,15 +1474,15 @@ class ScalarCompiler:
                             b.emit(ldr(1, 0, 8))
                         b.emit(ldr(0, 0))
                     else:
-                        b.emit(ldr(1, SP, context.hidden_ptr_slot))
+                        b.emit(ldr(1, self.frame_reg, context.hidden_ptr_slot))
                         self.emit_aggregate_copy_registers(0, 1, aggregate_size)
-                        b.emit(ldr(0, SP, context.hidden_ptr_slot))
+                        b.emit(ldr(0, self.frame_reg, context.hidden_ptr_slot))
                 else:
                     b.emit_many(load_immediate(0, 0))
                     if aggregate_size == 16:
                         b.emit_many(load_immediate(1, 0))
                     elif aggregate_size > 16:
-                        b.emit(ldr(0, SP, context.hidden_ptr_slot))
+                        b.emit(ldr(0, self.frame_reg, context.hidden_ptr_slot))
             elif statement.children:
                 self.emit_expr(context, statement.children[0])
                 if self.is_float_type(return_type):
@@ -1290,6 +1496,7 @@ class ScalarCompiler:
                                           statement.children[0].extra.get("type"))
             if self.is_integer_type(return_type):
                 self.normalize_integer(return_type)
+            self.emit_vla_cleanup_to_depth(context, 0)
             self.emit_epilogue(context)
             return
         if kind == "if":
@@ -1310,8 +1517,11 @@ class ScalarCompiler:
             start = b.new_label("while")
             end = b.new_label("endwhile")
             b.label(start)
+            loop_depth = len(context.vla_blocks)
             context.continue_labels.append(start)
             context.break_labels.append(end)
+            context.continue_depths.append(loop_depth)
+            context.break_depths.append(loop_depth)
             self.emit_expr(context, statement.children[0])
             b.branch("cbz", end, register=0)
             self.emit_statement(context, statement.children[1])
@@ -1319,14 +1529,19 @@ class ScalarCompiler:
             b.label(end)
             context.continue_labels.pop()
             context.break_labels.pop()
+            context.continue_depths.pop()
+            context.break_depths.pop()
             return
         if kind == "do":
             start = b.new_label("do")
             continue_label = b.new_label("docontinue")
             end = b.new_label("enddo")
             b.label(start)
+            loop_depth = len(context.vla_blocks)
             context.continue_labels.append(continue_label)
             context.break_labels.append(end)
+            context.continue_depths.append(loop_depth)
+            context.break_depths.append(loop_depth)
             self.emit_statement(context, statement.children[0])
             b.label(continue_label)
             self.emit_expr(context, statement.children[1])
@@ -1334,19 +1549,28 @@ class ScalarCompiler:
             b.label(end)
             context.continue_labels.pop()
             context.break_labels.pop()
+            context.continue_depths.pop()
+            context.break_depths.pop()
             return
         if kind == "for":
             init, condition, increment, body = statement.children
+            outer_depth = len(context.vla_blocks)
+            for_scope = isinstance(init, Declaration)
+            if for_scope:
+                context.vla_blocks.append([])
             if isinstance(init, Declaration):
                 self.emit_declaration(context, init)
             elif init is not None:
                 self.emit_expr(context, init)
+            loop_depth = len(context.vla_blocks)
             start = b.new_label("for")
             continue_label = b.new_label("forcontinue")
             end = b.new_label("endfor")
             b.label(start)
             context.continue_labels.append(continue_label)
             context.break_labels.append(end)
+            context.continue_depths.append(loop_depth)
+            context.break_depths.append(outer_depth)
             if condition is not None:
                 self.emit_expr(context, condition)
                 b.branch("cbz", end, register=0)
@@ -1358,18 +1582,26 @@ class ScalarCompiler:
             b.label(end)
             context.continue_labels.pop()
             context.break_labels.pop()
+            context.continue_depths.pop()
+            context.break_depths.pop()
+            if for_scope:
+                size_slots = context.vla_blocks.pop()
+                self.emit_vla_cleanup(context, size_slots)
             return
         if kind == "break":
             if not context.break_labels:
                 self.error("break outside a native loop", statement)
+            self.emit_vla_cleanup_to_depth(context, context.break_depths[-1])
             b.branch("b", context.break_labels[-1])
             return
         if kind == "continue":
             if not context.continue_labels:
                 self.error("continue outside a native loop", statement)
+            self.emit_vla_cleanup_to_depth(context, context.continue_depths[-1])
             b.branch("b", context.continue_labels[-1])
             return
         if kind == "goto":
+            self.emit_goto_cleanup(context, statement.extra["label"])
             b.branch("b", context.c_label(statement.extra["label"]))
             return
         if kind == "label":
@@ -1422,14 +1654,14 @@ class ScalarCompiler:
         end = b.new_label("endswitch")
         temporary = context.alloc_temp()
         self.emit_expr(context, statement.children[0])
-        b.emit(str_reg(0, SP, temporary))
+        b.emit(str_reg(0, self.frame_reg, temporary))
         for node in nodes:
             if node.kind != "case":
                 continue
             value = self.native_integer(node.children[0])
             if value is None:
                 self.error("native switch cases currently require integer constant expressions", node)
-            b.emit(ldr(0, SP, temporary))
+            b.emit(ldr(0, self.frame_reg, temporary))
             b.emit_many(load_immediate(1, value))
             b.emit(cmp_reg(0, 1))
             b.branch("cond", labels[id(node)], condition=0)
@@ -1438,14 +1670,16 @@ class ScalarCompiler:
         context.release_temp()
         context.switch_labels.append(labels)
         context.break_labels.append(end)
+        context.break_depths.append(len(context.vla_blocks))
         self.emit_statement(context, statement.children[1])
         context.break_labels.pop()
+        context.break_depths.pop()
         context.switch_labels.pop()
         b.label(end)
 
     def emit_zero_memory(self, context: FunctionContext, address_temp: int, size: int) -> None:
         b = self.builder
-        b.emit(ldr(0, SP, address_temp))
+        b.emit(ldr(0, self.frame_reg, address_temp))
         for offset in range(size):
             b.emit(0x39000000 | (offset << 10) | 31)  # strb wzr, [x0, #offset]
 
@@ -1463,10 +1697,10 @@ class ScalarCompiler:
                 if value_node is None:
                     continue
                 destination = context.alloc_temp()
-                b.emit(ldr(0, SP, base_temp))
+                b.emit(ldr(0, self.frame_reg, base_temp))
                 if offset:
                     self.emit_address_offset(0, 0, offset)
-                b.emit(str_reg(0, SP, destination))
+                b.emit(str_reg(0, self.frame_reg, destination))
                 self.emit_bitfield_store(context, None, value_node, bitfield,
                                          address_temp=destination)
                 context.release_temp()
@@ -1474,12 +1708,12 @@ class ScalarCompiler:
                     child.value is not None and not self.is_string_array(target, child.value):
                 destination = context.alloc_temp()
                 source = context.alloc_temp()
-                b.emit(ldr(0, SP, base_temp))
+                b.emit(ldr(0, self.frame_reg, base_temp))
                 if offset:
                     self.emit_address_offset(0, 0, offset)
-                b.emit(str_reg(0, SP, destination))
+                b.emit(str_reg(0, self.frame_reg, destination))
                 self.emit_expr(context, child.value)
-                b.emit(str_reg(0, SP, source))
+                b.emit(str_reg(0, self.frame_reg, source))
                 self.emit_aggregate_copy(context, target, destination, source)
                 context.release_temp()
                 context.release_temp()
@@ -1529,9 +1763,9 @@ class ScalarCompiler:
                 if bitfield is not None:
                     child_offset, _, _, _ = bitfield
                     destination = context.alloc_temp()
-                    b.emit(ldr(0, SP, base_temp))
+                    b.emit(ldr(0, self.frame_reg, base_temp))
                     self.emit_address_offset(0, 0, child_offset)
-                    b.emit(str_reg(0, SP, destination))
+                    b.emit(str_reg(0, self.frame_reg, destination))
                     value_node = child.value
                     if value_node is None and child.children:
                         value_node = child.children[0].value
@@ -1574,10 +1808,10 @@ class ScalarCompiler:
         typ = self.resolve_type(typ)
         b = self.builder
         destination = context.alloc_temp()
-        b.emit(ldr(0, SP, base_temp))
+        b.emit(ldr(0, self.frame_reg, base_temp))
         if offset:
             self.emit_address_offset(0, 0, offset)
-        b.emit(str_reg(0, SP, destination))
+        b.emit(str_reg(0, self.frame_reg, destination))
         if child.children:
             if typ.kind in {"struct", "union", "array"}:
                 self.emit_aggregate_initializer(context, typ, child, destination)
@@ -1587,7 +1821,7 @@ class ScalarCompiler:
             if self.is_string_array(typ, child.value):
                 data = self.decode_string(child.value)
                 for index, byte in enumerate(data[:self.type_size(typ)]):
-                    b.emit(ldr(0, SP, destination))
+                    b.emit(ldr(0, self.frame_reg, destination))
                     b.emit_many(load_immediate(1, byte))
                     b.emit(0x39000000 | (index << 10) | 1)  # strb w1, [x0, #index]
             elif typ.kind in {"struct", "union", "array"}:
@@ -1599,12 +1833,82 @@ class ScalarCompiler:
                     self.emit_to_double(child.value.extra.get("type"))
                 else:
                     self.emit_from_double(typ, child.value.extra.get("type"))
-                b.emit(str_reg(0, SP, value_temp))
-                b.emit(ldr(1, SP, value_temp))
-                b.emit(ldr(0, SP, destination))
+                b.emit(str_reg(0, self.frame_reg, value_temp))
+                b.emit(ldr(1, self.frame_reg, value_temp))
+                b.emit(ldr(0, self.frame_reg, destination))
                 self.emit_store_type(typ)
                 context.release_temp()
         context.release_temp()
+
+    def emit_vla_size(self, context: FunctionContext, typ: Type) -> None:
+        typ = self.resolve_type(typ)
+        b = self.builder
+        if typ is not None and typ.kind == "array":
+            element_temp = context.alloc_temp()
+            self.emit_vla_size(context, typ.element)
+            b.emit(str_reg(0, self.frame_reg, element_temp))
+            self.emit_expr(context, typ.length)
+            b.emit(ldr(1, self.frame_reg, element_temp))
+            b.emit(mul_reg(0, 0, 1))
+            context.release_temp()
+            return
+        b.emit_many(load_immediate(0, self.type_size(typ)))
+
+    def emit_vla_suffixes(self, context: FunctionContext, typ: Type,
+                          suffix_slots: list[int], depth: int = 0) -> None:
+        typ = self.resolve_type(typ)
+        b = self.builder
+        if typ is not None and typ.kind == "array":
+            self.emit_vla_suffixes(context, typ.element, suffix_slots, depth + 1)
+            self.emit_expr(context, typ.length)
+            b.emit(ldr(1, self.frame_reg, suffix_slots[depth + 1]))
+            b.emit(mul_reg(0, 0, 1))
+            b.emit(str_reg(0, self.frame_reg, suffix_slots[depth]))
+            return
+        b.emit_many(load_immediate(0, self.type_size(typ)))
+        b.emit(str_reg(0, self.frame_reg, suffix_slots[depth]))
+
+    def emit_vla_allocation(self, context: FunctionContext, typ: Type,
+                            pointer_slot: int, size_slot: int,
+                            suffix_slots: list[int]) -> None:
+        b = self.builder
+        size_temp = context.alloc_temp()
+        self.emit_vla_suffixes(context, typ, suffix_slots)
+        b.emit(str_reg(0, self.frame_reg, size_temp))
+        # Round the byte count, then round the resulting SP down.  The latter
+        # is necessary when an over-aligned VLA follows a 16-byte allocation.
+        alignment = max(16, self.type_alignment(typ))
+        b.emit_many(load_immediate(1, alignment - 1))
+        b.emit(add_reg(0, 0, 1))
+        b.emit_many(load_immediate(1, ~(alignment - 1)))
+        b.emit(and_reg(0, 0, 1))
+        b.emit(mov_reg(9, 0))                 # rounded byte count
+        b.emit(add_imm(10, SP, 0))            # old SP
+        b.emit(sub_reg(11, 10, 9))            # candidate new SP
+        b.emit_many(load_immediate(12, ~(alignment - 1)))
+        b.emit(and_reg(11, 11, 12))
+        b.emit(sub_reg(9, 10, 11))            # actual allocation, including padding
+        b.emit(add_imm(SP, 11, 0))
+        b.emit(str_reg(9, self.frame_reg, size_slot))
+        b.emit(ldr(0, self.frame_reg, size_temp))
+        b.emit(str_reg(0, self.frame_reg, suffix_slots[0]))
+        b.emit(add_imm(0, SP, 0))
+        b.emit(str_reg(0, self.frame_reg, pointer_slot))
+        context.release_temp()
+        if context.vla_blocks:
+            context.vla_blocks[-1].append(size_slot)
+
+    def emit_vla_cleanup(self, context: FunctionContext, size_slots: list[int]) -> None:
+        b = self.builder
+        for slot in reversed(size_slots):
+            b.emit(ldr(9, self.frame_reg, slot))
+            b.emit(add_imm(10, SP, 0))
+            b.emit(add_reg(10, 10, 9))
+            b.emit(add_imm(SP, 10, 0))
+
+    def emit_vla_cleanup_to_depth(self, context: FunctionContext, depth: int) -> None:
+        for size_slots in reversed(context.vla_blocks[depth:]):
+            self.emit_vla_cleanup(context, size_slots)
 
     def emit_declaration(self, context: FunctionContext, declaration: Declaration) -> None:
         if "typedef" in declaration.spec.storage or "static" in declaration.spec.storage:
@@ -1615,17 +1919,22 @@ class ScalarCompiler:
             symbol = getattr(declarator, "symbol", None)
             key = id(symbol) if symbol is not None else None
             slot = context.symbol_slots.get(key, context.slots.get(name))
+            typ = self.resolve_type(declarator.resolved_type)
+            vla_size_slot = context.vla_size_slots.get(key, context.vla_size_names.get(name))
+            vla_suffix_slots = context.vla_suffix_slots.get(key, context.vla_suffix_names.get(name))
+            if vla_size_slot is not None and vla_suffix_slots is not None and slot is not None:
+                self.emit_vla_allocation(context, typ, slot, vla_size_slot, vla_suffix_slots)
+                continue
             if initializer is None or slot is None:
                 continue
-            typ = self.resolve_type(declarator.resolved_type)
             if typ is not None and (typ.kind in {"struct", "union", "array"} or initializer.children or initializer.value is None):
                 destination = context.alloc_temp()
-                self.emit_address_offset(0, SP, slot)
-                self.builder.emit(str_reg(0, SP, destination))
+                self.emit_address_offset(0, self.frame_reg, slot)
+                self.builder.emit(str_reg(0, self.frame_reg, destination))
                 if typ.kind in {"struct", "union"} and initializer.value is not None and not initializer.children:
                     source = context.alloc_temp()
                     self.emit_expr(context, initializer.value)
-                    self.builder.emit(str_reg(0, SP, source))
+                    self.builder.emit(str_reg(0, self.frame_reg, source))
                     self.emit_aggregate_copy(context, typ, destination, source)
                     context.release_temp()
                 elif initializer.value is not None and self.is_string_array(typ, initializer.value):
@@ -1642,9 +1951,9 @@ class ScalarCompiler:
                     self.emit_to_double(initializer.value.extra.get("type"))
                 else:
                     self.emit_from_double(typ, initializer.value.extra.get("type"))
-                self.builder.emit(str_reg(0, SP, value_temp))
-                self.emit_address_offset(0, SP, slot)
-                self.builder.emit(ldr(1, SP, value_temp))
+                self.builder.emit(str_reg(0, self.frame_reg, value_temp))
+                self.emit_address_offset(0, self.frame_reg, slot)
+                self.builder.emit(ldr(1, self.frame_reg, value_temp))
                 self.emit_store_type(typ)
                 context.release_temp()
 
@@ -1678,17 +1987,22 @@ class ScalarCompiler:
                 self.emit_function_address(expression.value)
                 return
             key = id(symbol) if symbol is not None else None
+            vla_size_slot = context.vla_size_slots.get(key, context.vla_size_names.get(expression.value))
+            if vla_size_slot is not None:
+                pointer_slot = context.symbol_slots.get(key, context.slots.get(expression.value))
+                b.emit(ldr(0, self.frame_reg, pointer_slot))
+                return
             if key in context.reference_params:
-                b.emit(ldr(0, SP, context.symbol_slots[key]))
+                b.emit(ldr(0, self.frame_reg, context.symbol_slots[key]))
                 return
             if key in context.symbol_slots:
-                self.emit_address_offset(0, SP, context.symbol_slots[key])
+                self.emit_address_offset(0, self.frame_reg, context.symbol_slots[key])
                 return
             if key in context.symbol_static:
                 self.emit_symbol_address(context.symbol_static[key])
                 return
             if expression.value in context.slots:
-                self.emit_address_offset(0, SP, context.slots[expression.value])
+                self.emit_address_offset(0, self.frame_reg, context.slots[expression.value])
                 return
             if expression.value in context.static_symbols:
                 self.emit_symbol_address(context.static_symbols[expression.value])
@@ -1730,16 +2044,32 @@ class ScalarCompiler:
                 self.emit_lvalue_address(context, base)
             else:
                 self.emit_expr(context, base)
-            temporary = context.alloc_temp()
-            b.emit(str_reg(0, SP, temporary))
+            suffix_slot = self.vla_suffix_slot(context, expression)
+            dynamic_element = self.is_vla_type(element)
+            temporary_count = 2 if suffix_slot is not None or dynamic_element else 1
+            temporary = context.alloc_temp(temporary_count)
+            b.emit(str_reg(0, self.frame_reg, temporary))
             self.emit_expr(context, index)
-            b.emit(ldr(1, SP, temporary))
-            context.release_temp()
-            size = self.type_size(element)
-            if size != 1:
-                b.emit_many(load_immediate(2, size))
+            if suffix_slot is not None:
+                b.emit(ldr(1, self.frame_reg, temporary))
+                b.emit(ldr(2, self.frame_reg, suffix_slot))
                 b.emit(mul_reg(0, 0, 2))
+            elif dynamic_element:
+                b.emit(str_reg(0, self.frame_reg, temporary + 8))
+                b.emit(ldr(1, self.frame_reg, temporary))
+                self.emit_vla_size(context, element)
+                b.emit(mov_reg(2, 0))
+                b.emit(ldr(0, self.frame_reg, temporary + 8))
+                b.emit(ldr(1, self.frame_reg, temporary))
+                b.emit(mul_reg(0, 0, 2))
+            else:
+                b.emit(ldr(1, self.frame_reg, temporary))
+                size = self.type_size(element)
+                if size != 1:
+                    b.emit_many(load_immediate(2, size))
+                    b.emit(mul_reg(0, 0, 2))
             b.emit(add_reg(0, 1, 0))
+            context.release_temp(temporary_count)
             return
         self.error(f"native backend cannot form an address for '{kind}'", expression)
 
@@ -1820,18 +2150,18 @@ class ScalarCompiler:
         unit_size = self.type_size(typ)
         value_temp = context.alloc_temp()
         self.emit_expr(context, value)
-        b.emit(str_reg(0, SP, value_temp))
+        b.emit(str_reg(0, self.frame_reg, value_temp))
         if address_temp is None:
             self.emit_lvalue_address(context, target)
             b.emit(mov_reg(3, 0))
         else:
-            b.emit(ldr(3, SP, address_temp))
+            b.emit(ldr(3, self.frame_reg, address_temp))
         self.emit_load_unit(1, 3, unit_size)
         field_mask = ((1 << width) - 1 if width < 64 else (1 << 64) - 1) << bit_offset
         unit_mask = (1 << (unit_size * 8)) - 1
         b.emit_many(load_immediate(2, unit_mask & ~field_mask))
         b.emit(and_reg(1, 1, 2))
-        b.emit(ldr(0, SP, value_temp))
+        b.emit(ldr(0, self.frame_reg, value_temp))
         value_mask = (1 << width) - 1 if width < 64 else (1 << 64) - 1
         b.emit_many(load_immediate(2, value_mask))
         b.emit(and_reg(0, 0, 2))
@@ -1840,7 +2170,7 @@ class ScalarCompiler:
             b.emit(lslv(0, 0, 2))
         b.emit(or_reg(1, 1, 0))
         self.emit_store_unit(1, 3, unit_size)
-        b.emit(ldr(0, SP, value_temp))
+        b.emit(ldr(0, self.frame_reg, value_temp))
         b.emit_many(load_immediate(2, value_mask))
         b.emit(and_reg(0, 0, 2))
         if typ.signed is True and width < 64:
@@ -2115,12 +2445,29 @@ class ScalarCompiler:
             return typ.element
         return None
 
-    def scale_pointer_operand(self, register: int, element: Type | None) -> None:
-        size = self.type_size(element)
-        if size == 1:
+    def scale_pointer_operand(self, context: FunctionContext, register: int, element: Type | None,
+                              size_slot: int | None = None) -> None:
+        b = self.builder
+        if size_slot is not None:
+            b.emit(ldr(2, self.frame_reg, size_slot))
+            b.emit(mul_reg(register, register, 2))
             return
-        self.builder.emit_many(load_immediate(2, size))
-        self.builder.emit(mul_reg(register, register, 2))
+        if not self.is_vla_type(element):
+            size = self.type_size(element)
+            if size == 1:
+                return
+            self.builder.emit_many(load_immediate(2, size))
+            self.builder.emit(mul_reg(register, register, 2))
+            return
+        temporary = context.alloc_temp(2)
+        b.emit(str_reg(0, self.frame_reg, temporary))
+        b.emit(str_reg(1, self.frame_reg, temporary + 8))
+        self.emit_vla_size(context, element)
+        b.emit(mov_reg(2, 0))
+        b.emit(ldr(0, self.frame_reg, temporary))
+        b.emit(ldr(1, self.frame_reg, temporary + 8))
+        b.emit(mul_reg(register, register, 2))
+        context.release_temp(2)
 
     def is_float_expression(self, expression: Expr) -> bool:
         if self.is_float_type(expression.extra.get("type")):
@@ -2134,10 +2481,10 @@ class ScalarCompiler:
         temporary = context.alloc_temp()
         self.emit_expr(context, left)
         self.emit_to_float(left.extra.get("type"))
-        b.emit(str_reg(0, SP, temporary))
+        b.emit(str_reg(0, self.frame_reg, temporary))
         self.emit_expr(context, right)
         self.emit_to_float(right.extra.get("type"))
-        b.emit(ldr(1, SP, temporary))
+        b.emit(ldr(1, self.frame_reg, temporary))
         context.release_temp()
         b.emit(fmov_s_from_w(0, 0))
         b.emit(fmov_s_from_w(1, 1))
@@ -2175,10 +2522,10 @@ class ScalarCompiler:
         temporary = context.alloc_temp()
         self.emit_expr(context, left)
         self.emit_to_double(left.extra.get("type"))
-        b.emit(str_reg(0, SP, temporary))
+        b.emit(str_reg(0, self.frame_reg, temporary))
         self.emit_expr(context, right)
         self.emit_to_double(right.extra.get("type"))
-        b.emit(ldr(1, SP, temporary))
+        b.emit(ldr(1, self.frame_reg, temporary))
         context.release_temp()
         b.emit(fmov_d_from_x(1, 1))
         b.emit(fmov_d_from_x(0, 0))
@@ -2395,14 +2742,28 @@ class ScalarCompiler:
             b.emit_many(load_immediate(0, self.type_alignment(typ)))
             return
         if kind == "sizeof":
-            if expression.children[0].kind == "string":
-                b.emit_many(load_immediate(0, len(self.decode_string(expression.children[0]))))
+            child = expression.children[0]
+            if child.kind == "string":
+                b.emit_many(load_immediate(0, len(self.decode_string(child))))
             else:
-                typ = expression.children[0].extra.get("type")
-                b.emit_many(load_immediate(0, self.type_size(typ)))
+                typ = child.extra.get("type")
+                if self.is_vla_type(typ):
+                    # A VLA operand is evaluated, but its instance size is the
+                    # size captured by its declaration, not a fresh bound eval.
+                    self.emit_expr(context, child)
+                    suffix_slot = self.vla_suffix_slot(context, child)
+                    if suffix_slot is not None:
+                        b.emit(ldr(0, self.frame_reg, suffix_slot))
+                    else:
+                        self.emit_vla_size(context, typ)
+                else:
+                    b.emit_many(load_immediate(0, self.type_size(typ)))
             return
         if kind == "sizeof_type":
-            b.emit_many(load_immediate(0, self.type_size(expression.value)))
+            if self.is_vla_type(expression.value):
+                self.emit_vla_size(context, expression.value)
+            else:
+                b.emit_many(load_immediate(0, self.type_size(expression.value)))
             return
         if kind == "unary":
             self.emit_unary(context, expression)
@@ -2505,28 +2866,40 @@ class ScalarCompiler:
         b = self.builder
         temporary = context.alloc_temp(2)
         self.emit_lvalue_address(context, expression)
-        b.emit(str_reg(0, SP, temporary))
+        b.emit(str_reg(0, self.frame_reg, temporary))
         self.emit_load_type(expression.extra.get("type"))
         if not prefix:
-            b.emit(str_reg(0, SP, temporary + 8))
+            b.emit(str_reg(0, self.frame_reg, temporary + 8))
         amount = delta
         typ = self.resolve_type(expression.extra.get("type"))
-        if typ is not None and typ.kind == "pointer" and typ.element is not None:
-            amount *= self.type_size(typ.element)
-        self.emit_address_offset(0, 0, amount)
+        dynamic_element = (typ is not None and typ.kind == "pointer" and typ.element is not None and
+                           self.is_vla_type(typ.element))
+        if dynamic_element:
+            address_temp = context.alloc_temp()
+            b.emit(str_reg(0, self.frame_reg, address_temp))
+            self.emit_vla_size(context, typ.element)
+            b.emit_many(load_immediate(1, delta))
+            b.emit(mul_reg(0, 0, 1))
+            b.emit(ldr(1, self.frame_reg, address_temp))
+            b.emit(add_reg(0, 1, 0))
+            context.release_temp()
+        else:
+            if typ is not None and typ.kind == "pointer" and typ.element is not None:
+                amount *= self.type_size(typ.element)
+            self.emit_address_offset(0, 0, amount)
         b.emit(mov_reg(1, 0))
-        b.emit(ldr(0, SP, temporary))
+        b.emit(ldr(0, self.frame_reg, temporary))
         self.emit_store_type(expression.extra.get("type"))
         if prefix:
             b.emit(mov_reg(0, 1))
         else:
-            b.emit(ldr(0, SP, temporary + 8))
+            b.emit(ldr(0, self.frame_reg, temporary + 8))
         context.release_temp(2)
 
     def emit_aggregate_copy(self, context: FunctionContext, typ: Type, destination: int, source: int) -> None:
         b = self.builder
-        b.emit(ldr(1, SP, destination))
-        b.emit(ldr(2, SP, source))
+        b.emit(ldr(1, self.frame_reg, destination))
+        b.emit(ldr(2, self.frame_reg, source))
         size = self.type_size(typ)
         offset = 0
         while offset + 8 <= size:
@@ -2556,9 +2929,9 @@ class ScalarCompiler:
                 self.error("native backend currently copies aggregates from an lvalue only", expression)
             temporary = context.alloc_temp(2)
             self.emit_expr(context, value)
-            b.emit(str_reg(0, SP, temporary + 8))
+            b.emit(str_reg(0, self.frame_reg, temporary + 8))
             self.emit_lvalue_address(context, target)
-            b.emit(str_reg(0, SP, temporary))
+            b.emit(str_reg(0, self.frame_reg, temporary))
             self.emit_aggregate_copy(context, target_type, temporary, temporary + 8)
             context.release_temp(2)
             return
@@ -2572,9 +2945,9 @@ class ScalarCompiler:
             self.emit_to_double(value.extra.get("type"))
         else:
             self.emit_from_double(target_type, value.extra.get("type"))
-        b.emit(str_reg(0, SP, temporary))
+        b.emit(str_reg(0, self.frame_reg, temporary))
         self.emit_lvalue_address(context, target)
-        b.emit(ldr(1, SP, temporary))
+        b.emit(ldr(1, self.frame_reg, temporary))
         target_type = target.extra.get("type") or context.types.get(target.value) or self.global_types.get(target.value)
         self.emit_store_type(target_type)
         b.emit(mov_reg(0, 1))
@@ -2623,9 +2996,9 @@ class ScalarCompiler:
             return
         temporary = context.alloc_temp()
         self.emit_expr(context, left)
-        b.emit(str_reg(0, SP, temporary))
+        b.emit(str_reg(0, self.frame_reg, temporary))
         self.emit_expr(context, right)
-        b.emit(ldr(1, SP, temporary))
+        b.emit(ldr(1, self.frame_reg, temporary))
         context.release_temp()
 
         left_element = self.pointer_element(left)
@@ -2633,9 +3006,11 @@ class ScalarCompiler:
         pointer_difference = op == "-" and left_element is not None and right_element is not None
         if op in {"+", "-"}:
             if left_element is not None and right_element is None:
-                self.scale_pointer_operand(0, left_element)
+                self.scale_pointer_operand(context, 0, left_element,
+                                           self.vla_suffix_slot(context, left, element=True))
             elif op == "+" and right_element is not None and left_element is None:
-                self.scale_pointer_operand(1, right_element)
+                self.scale_pointer_operand(context, 1, right_element,
+                                           self.vla_suffix_slot(context, right, element=True))
 
         if op == "+":
             b.emit(add_reg(0, 1, 0))
@@ -2690,10 +3065,23 @@ class ScalarCompiler:
             self.error(f"native backend does not yet support binary operator '{op}'", expression)
 
         if pointer_difference:
-            size = self.type_size(left_element)
-            if size != 1:
-                b.emit_many(load_immediate(2, size))
+            size_slot = self.vla_suffix_slot(context, left, element=True)
+            if size_slot is not None:
+                b.emit(ldr(2, self.frame_reg, size_slot))
                 b.emit(rr(0x9AC00C00, 0, 0, 2))  # sdiv x0, x0, x2
+            elif self.is_vla_type(left_element):
+                temporary = context.alloc_temp()
+                b.emit(str_reg(0, self.frame_reg, temporary))
+                self.emit_vla_size(context, left_element)
+                b.emit(mov_reg(2, 0))
+                b.emit(ldr(0, self.frame_reg, temporary))
+                context.release_temp()
+                b.emit(rr(0x9AC00C00, 0, 0, 2))
+            else:
+                size = self.type_size(left_element)
+                if size != 1:
+                    b.emit_many(load_immediate(2, size))
+                    b.emit(rr(0x9AC00C00, 0, 0, 2))  # sdiv x0, x0, x2
         if op in {"+", "-", "*", "&", "|", "^"} and not pointer_difference:
             self.normalize_integer(expression.extra.get("type"))
 
@@ -2707,20 +3095,20 @@ class ScalarCompiler:
                 self.error("va_start used in a non-variadic native function", expression)
             temporary = context.alloc_temp()
             self.emit_lvalue_address(context, expression.children[1])
-            b.emit(str_reg(0, SP, temporary))
-            b.emit(ldr(1, SP, context.va_entry_slot))
+            b.emit(str_reg(0, self.frame_reg, temporary))
+            b.emit(ldr(1, self.frame_reg, context.va_entry_slot))
             if context.va_stack_offset:
                 self.emit_address_offset(1, 1, context.va_stack_offset)
-            b.emit(ldr(0, SP, temporary))
+            b.emit(ldr(0, self.frame_reg, temporary))
             b.emit(str_reg(1, 0))
             context.release_temp()
             return
         if name == "__builtin_va_copy":
             temporary = context.alloc_temp()
             self.emit_expr(context, expression.children[2])
-            b.emit(str_reg(0, SP, temporary))
+            b.emit(str_reg(0, self.frame_reg, temporary))
             self.emit_lvalue_address(context, expression.children[1])
-            b.emit(ldr(1, SP, temporary))
+            b.emit(ldr(1, self.frame_reg, temporary))
             b.emit(str_reg(1, 0))
             context.release_temp()
             return
@@ -2752,13 +3140,13 @@ class ScalarCompiler:
         b = self.builder
         argument = expression.children[0]
         self.emit_expr(context, argument)
-        b.emit(str_reg(0, SP, temporary))
+        b.emit(str_reg(0, self.frame_reg, temporary))
         self.emit_lvalue_address(context, argument)
-        b.emit(str_reg(0, SP, temporary + 8))
-        b.emit(ldr(2, SP, temporary))
+        b.emit(str_reg(0, self.frame_reg, temporary + 8))
+        b.emit(ldr(2, self.frame_reg, temporary))
         if size > 16:
             b.emit(ldr(2, 2))
-        self.emit_address_offset(1, SP, destination)
+        self.emit_address_offset(1, self.frame_reg, destination)
         chunk = 0
         while chunk < size:
             amount = min(2048, size - chunk)
@@ -2774,11 +3162,11 @@ class ScalarCompiler:
             if chunk < size:
                 self.emit_address_offset(2, 2, amount)
                 self.emit_address_offset(1, 1, amount)
-        b.emit(ldr(0, SP, temporary))
+        b.emit(ldr(0, self.frame_reg, temporary))
         self.emit_address_offset(0, 0, 8 if size > 16 else self.align(size, 8))
-        b.emit(ldr(2, SP, temporary + 8))
+        b.emit(ldr(2, self.frame_reg, temporary + 8))
         b.emit(str_reg(0, 2))
-        self.emit_address_offset(0, SP, destination)
+        self.emit_address_offset(0, self.frame_reg, destination)
         context.release_temp(destination_count)
         context.release_temp(3)
 
@@ -2791,15 +3179,15 @@ class ScalarCompiler:
         b = self.builder
         temporary = context.alloc_temp(3)
         self.emit_expr(context, argument)
-        b.emit(str_reg(0, SP, temporary))
+        b.emit(str_reg(0, self.frame_reg, temporary))
         self.emit_lvalue_address(context, argument)
-        b.emit(str_reg(0, SP, temporary + 8))
-        b.emit(ldr(0, SP, temporary))
+        b.emit(str_reg(0, self.frame_reg, temporary + 8))
+        b.emit(ldr(0, self.frame_reg, temporary))
         self.emit_load_type(typ)
         b.emit(mov_reg(1, 0))
-        b.emit(ldr(0, SP, temporary))
+        b.emit(ldr(0, self.frame_reg, temporary))
         b.emit(add_imm(0, 0, 8))
-        b.emit(ldr(2, SP, temporary + 8))
+        b.emit(ldr(2, self.frame_reg, temporary + 8))
         b.emit(str_reg(0, 2))
         b.emit(mov_reg(0, 1))
         context.release_temp(3)
@@ -2814,7 +3202,7 @@ class ScalarCompiler:
         base = context.alloc_temp(len(args))
         for index, arg in enumerate(args):
             self.emit_expr(context, arg)
-            b.emit(str_reg(0, SP, base + index * 8))
+            b.emit(str_reg(0, self.frame_reg, base + index * 8))
         pointer_type = self.resolve_type(args[0].extra.get("type"))
         target = self.resolve_type(pointer_type.element) if pointer_type is not None and pointer_type.kind == "pointer" else Type("int", signed=True)
         if target is None:
@@ -2823,10 +3211,10 @@ class ScalarCompiler:
         if name == "__atomic_store_n" and target.kind in {"struct", "union"}:
             destination = context.alloc_temp()
             source = context.alloc_temp()
-            b.emit(ldr(0, SP, ptr))
-            b.emit(str_reg(0, SP, destination))
-            b.emit(ldr(0, SP, base + 8))
-            b.emit(str_reg(0, SP, source))
+            b.emit(ldr(0, self.frame_reg, ptr))
+            b.emit(str_reg(0, self.frame_reg, destination))
+            b.emit(ldr(0, self.frame_reg, base + 8))
+            b.emit(str_reg(0, self.frame_reg, source))
             self.emit_aggregate_copy(context, target, destination, source)
             context.release_temp()
             context.release_temp()
@@ -2836,8 +3224,8 @@ class ScalarCompiler:
             self.error("atomic builtin requires a scalar object", expression)
         if name in ATOMIC_VOID_BUILTINS:
             if name == "__atomic_store_n":
-                b.emit(ldr(0, SP, ptr))
-                b.emit(ldr(1, SP, base + 8))
+                b.emit(ldr(0, self.frame_reg, ptr))
+                b.emit(ldr(1, self.frame_reg, base + 8))
                 self.emit_store_type(target)
             # Fences are no-ops in this single-threaded runtime model.
             context.release_temp(len(args))
@@ -2847,20 +3235,20 @@ class ScalarCompiler:
             context.release_temp(len(args))
             return
         if name == "__atomic_load_n":
-            b.emit(ldr(0, SP, ptr))
+            b.emit(ldr(0, self.frame_reg, ptr))
             self.emit_load_type(target)
             self.normalize_integer(target)
             context.release_temp(len(args))
             return
         if name == "__atomic_exchange_n":
             old = context.alloc_temp()
-            b.emit(ldr(0, SP, ptr))
+            b.emit(ldr(0, self.frame_reg, ptr))
             self.emit_load_type(target)
-            b.emit(str_reg(0, SP, old))
-            b.emit(ldr(0, SP, ptr))
-            b.emit(ldr(1, SP, base + 8))
+            b.emit(str_reg(0, self.frame_reg, old))
+            b.emit(ldr(0, self.frame_reg, ptr))
+            b.emit(ldr(1, self.frame_reg, base + 8))
             self.emit_store_type(target)
-            b.emit(ldr(0, SP, old))
+            b.emit(ldr(0, self.frame_reg, old))
             self.normalize_integer(target)
             context.release_temp()
             context.release_temp(len(args))
@@ -2868,26 +3256,26 @@ class ScalarCompiler:
         if name == "__atomic_compare_exchange_n":
             current = context.alloc_temp()
             expected = context.alloc_temp()
-            b.emit(ldr(0, SP, ptr))
+            b.emit(ldr(0, self.frame_reg, ptr))
             self.emit_load_type(target)
-            b.emit(str_reg(0, SP, current))
-            b.emit(ldr(0, SP, base + 8))
+            b.emit(str_reg(0, self.frame_reg, current))
+            b.emit(ldr(0, self.frame_reg, base + 8))
             self.emit_load_type(target)
-            b.emit(str_reg(0, SP, expected))
-            b.emit(ldr(0, SP, current))
-            b.emit(ldr(1, SP, expected))
+            b.emit(str_reg(0, self.frame_reg, expected))
+            b.emit(ldr(0, self.frame_reg, current))
+            b.emit(ldr(1, self.frame_reg, expected))
             b.emit(cmp_reg(0, 1))
             equal = b.new_label("atomic_equal")
             end = b.new_label("atomic_compare_end")
             b.branch("cond", equal, condition=0)
-            b.emit(ldr(0, SP, base + 8))
-            b.emit(ldr(1, SP, current))
+            b.emit(ldr(0, self.frame_reg, base + 8))
+            b.emit(ldr(1, self.frame_reg, current))
             self.emit_store_type(target)
             b.emit_many(load_immediate(0, 0))
             b.branch("b", end)
             b.label(equal)
-            b.emit(ldr(0, SP, ptr))
-            b.emit(ldr(1, SP, base + 16))
+            b.emit(ldr(0, self.frame_reg, ptr))
+            b.emit(ldr(1, self.frame_reg, base + 16))
             self.emit_store_type(target)
             b.emit_many(load_immediate(0, 1))
             b.label(end)
@@ -2896,11 +3284,11 @@ class ScalarCompiler:
             return
         if name in ATOMIC_VALUE_BUILTINS:
             old = context.alloc_temp()
-            b.emit(ldr(0, SP, ptr))
+            b.emit(ldr(0, self.frame_reg, ptr))
             self.emit_load_type(target)
-            b.emit(str_reg(0, SP, old))
-            b.emit(ldr(0, SP, old))
-            b.emit(ldr(1, SP, base + 8))
+            b.emit(str_reg(0, self.frame_reg, old))
+            b.emit(ldr(0, self.frame_reg, old))
+            b.emit(ldr(1, self.frame_reg, base + 8))
             operation = name.replace("__atomic_", "", 1)
             if operation.startswith("fetch_"):
                 operation = operation[6:]
@@ -2925,10 +3313,10 @@ class ScalarCompiler:
             else:
                 self.error(f"unsupported atomic operation '{name}'", expression)
             b.emit(mov_reg(1, 0))
-            b.emit(ldr(0, SP, ptr))
+            b.emit(ldr(0, self.frame_reg, ptr))
             self.emit_store_type(target)
             if returns_old:
-                b.emit(ldr(0, SP, old))
+                b.emit(ldr(0, self.frame_reg, old))
             else:
                 b.emit(mov_reg(0, 1))
             self.normalize_integer(target)
@@ -3004,7 +3392,7 @@ class ScalarCompiler:
         b = self.builder
         if not direct:
             self.emit_expr(context, callee)
-            b.emit(str_reg(0, SP, temporary))
+            b.emit(str_reg(0, self.frame_reg, temporary))
         for index, arg in enumerate(args):
             expected_type = expected_params[index].type if expected_params is not None and index < len(expected_params) else arg.extra.get("type")
             resolved_expected = self.resolve_type(expected_type)
@@ -3014,11 +3402,11 @@ class ScalarCompiler:
             if aggregate:
                 # The expression produces an address for an aggregate value.
                 # Copy its raw eightbytes into this argument's temporary slots.
-                b.emit(str_reg(0, SP, argument_base + argument_offsets[index]))
-                b.emit(ldr(1, SP, argument_base + argument_offsets[index]))
+                b.emit(str_reg(0, self.frame_reg, argument_base + argument_offsets[index]))
+                b.emit(ldr(1, self.frame_reg, argument_base + argument_offsets[index]))
                 for chunk in range(self.type_size(resolved_expected) // 8):
                     b.emit(ldr(2, 1, chunk * 8))
-                    b.emit(str_reg(2, SP, argument_base + argument_offsets[index] + chunk * 8))
+                    b.emit(str_reg(2, self.frame_reg, argument_base + argument_offsets[index] + chunk * 8))
             else:
                 optional = variadic and index >= named_count
                 arg_type = arg.extra.get("type")
@@ -3032,10 +3420,10 @@ class ScalarCompiler:
                         self.emit_to_double(arg_type)
                     elif not self.is_floating_type(expected_type) and self.is_floating_type(arg_type):
                         self.emit_from_double(expected_type, arg_type)
-                b.emit(str_reg(0, SP, argument_base + argument_offsets[index]))
+                b.emit(str_reg(0, self.frame_reg, argument_base + argument_offsets[index]))
         outgoing = 0
         if not direct:
-            b.emit(ldr(16, SP, temporary))
+            b.emit(ldr(16, self.frame_reg, temporary))
         integer_argument = 0
         double_argument = 0
         stack_offset = 0
@@ -3058,21 +3446,21 @@ class ScalarCompiler:
                 registers_needed = argument_sizes[index] // 8
                 if not optional and integer_argument + registers_needed <= 8:
                     for chunk in range(registers_needed):
-                        b.emit(ldr(integer_argument, SP, argument_base + argument_offsets[index] + chunk * 8))
+                        b.emit(ldr(integer_argument, self.frame_reg, argument_base + argument_offsets[index] + chunk * 8))
                         integer_argument += 1
                 else:
                     stack_arguments.append((index, stack_offset, argument_sizes[index]))
                     stack_offset += argument_sizes[index]
             elif not optional and float_arg and double_argument < 8:
-                b.emit(load_w(15, SP, argument_base + argument_offsets[index]))
+                b.emit(load_w(15, self.frame_reg, argument_base + argument_offsets[index]))
                 b.emit(fmov_s_from_w(double_argument, 15))
                 double_argument += 1
             elif not optional and double and double_argument < 8:
-                b.emit(ldr(15, SP, argument_base + argument_offsets[index]))
+                b.emit(ldr(15, self.frame_reg, argument_base + argument_offsets[index]))
                 b.emit(fmov_d_from_x(double_argument, 15))
                 double_argument += 1
             elif not optional and not double and not float_arg and integer_argument < 8:
-                b.emit(ldr(integer_argument, SP, argument_base + argument_offsets[index]))
+                b.emit(ldr(integer_argument, self.frame_reg, argument_base + argument_offsets[index]))
                 integer_argument += 1
             else:
                 size = 4 if float_arg else 8
@@ -3084,18 +3472,19 @@ class ScalarCompiler:
             for index, offset, size in stack_arguments:
                 for chunk_offset in range(0, size, 8):
                     chunk_size = min(8, size - chunk_offset)
-                    source = outgoing + argument_base + argument_offsets[index] + chunk_offset
+                    source_adjust = 0 if context.use_fp else outgoing
+                    source = source_adjust + argument_base + argument_offsets[index] + chunk_offset
                     destination = offset + chunk_offset
                     if chunk_size == 8:
-                        b.emit(ldr(15, SP, source))
+                        b.emit(ldr(15, self.frame_reg, source))
                         b.emit(str_reg(15, SP, destination))
                     elif chunk_size == 4:
-                        b.emit(load_w(15, SP, source))
+                        b.emit(load_w(15, self.frame_reg, source))
                         b.emit(store_w(15, SP, destination))
         aggregate_return = self.resolve_type(return_type)
         if aggregate_return is not None and aggregate_return.kind in {"struct", "union"} and \
                 self.type_size(aggregate_return) > 16:
-            self.emit_address_offset(8, SP, context.aggregate_return_slot)
+            self.emit_address_offset(8, self.frame_reg, context.aggregate_return_slot)
         if not direct:
             b.emit(blr(16))
         elif local_function is not None or callee.value in self.atomic_stub_names:
@@ -3107,10 +3496,10 @@ class ScalarCompiler:
         if aggregate_return is not None and aggregate_return.kind in {"struct", "union"}:
             aggregate_size = self.type_size(aggregate_return)
             if aggregate_size <= 16:
-                b.emit(str_reg(0, SP, context.aggregate_return_slot))
+                b.emit(str_reg(0, self.frame_reg, context.aggregate_return_slot))
                 if aggregate_size == 16:
-                    b.emit(str_reg(1, SP, context.aggregate_return_slot + 8))
-            self.emit_address_offset(0, SP, context.aggregate_return_slot)
+                    b.emit(str_reg(1, self.frame_reg, context.aggregate_return_slot + 8))
+            self.emit_address_offset(0, self.frame_reg, context.aggregate_return_slot)
         if self.is_integer_type(return_type):
             self.normalize_integer(return_type)
         context.release_temp(temporary_count)

@@ -108,6 +108,12 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_atomic_builtins(self):
         self.compile_and_run("native_atomic.c", 0)
 
+    def test_variable_length_arrays(self):
+        self.compile_and_run("native_vla.c", 0)
+
+    def test_vla_abi_and_control_flow(self):
+        self.compile_and_run("native_vla_abi.c", 0)
+
     def test_macro_expansion_and_stack(self):
         self.compile_and_run("native_macros.c", 0)
 
