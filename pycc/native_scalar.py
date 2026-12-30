@@ -1022,6 +1022,14 @@ class ScalarCompiler:
                 "_" + function.name, offsets["func_" + function.name],
                 external="static" not in function.spec.storage,
             ))
+            symbols.append(ObjectSymbol(
+                "func_" + function.name, offsets["func_" + function.name],
+                external=False,
+            ))
+        for name in sorted(self.atomic_stub_names):
+            symbols.append(ObjectSymbol(
+                "func_" + name, offsets["func_" + name], external=False,
+            ))
         return MachOObject(code, symbols, self.builder.relocations,
                            data=bytes(self.data), data_symbols=self.data_symbols,
                            data_relocations=self.data_relocations,
@@ -2198,7 +2206,10 @@ class ScalarCompiler:
 
     def emit_function_address(self, name: str) -> None:
         if name in self.functions or name in self.atomic_stub_names:
-            self.builder.address("adr", "func_" + name, rd=0)
+            # ADR reaches only +/-1 MiB.  Large translation units place
+            # functions much farther apart, so use page-relative addressing.
+            self.builder.address("adrp", "func_" + name, rd=0)
+            self.builder.address("add_addr", "func_" + name, rd=0, rn=0)
         else:
             self.builder.address("got_adrp", "_" + name, rd=0)
             self.builder.address("got_load", "_" + name, rd=0, rn=0)

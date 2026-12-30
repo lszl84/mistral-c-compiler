@@ -141,6 +141,9 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_static_data_addresses(self):
         self.compile_and_run("native_data_address.c", 0)
 
+    def test_function_address_relocation(self):
+        self.compile_and_run("native_function_address.c", 0)
+
     def test_arithmetic_operators(self):
         self.compile_and_run("native_operators.c", 121)
 

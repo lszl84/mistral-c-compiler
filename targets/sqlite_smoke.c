@@ -3,6 +3,7 @@
 
 int main(void) {
     sqlite3 *db = 0;
+    sqlite3 *db2 = 0;
     sqlite3_stmt *stmt = 0;
     char *error = 0;
     int rc = sqlite3_open(":memory:", &db);
@@ -21,7 +22,9 @@ int main(void) {
     printf("sqlite %s query -> %d\n", sqlite3_libversion(),
            sqlite3_column_int(stmt, 0));
     sqlite3_finalize(stmt);
+    if (sqlite3_close(db) != SQLITE_OK) return 6;
 
-    /* sqlite3_close and sqlite3_close_v2 are a separate backend milestone. */
+    if (sqlite3_open(":memory:", &db2) != SQLITE_OK) return 7;
+    if (sqlite3_close_v2(db2) != SQLITE_OK) return 8;
     return 0;
 }

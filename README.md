@@ -151,9 +151,8 @@ that the returned value is 42.
 
 The initial target uses standard malloc, POSIX locking, and
 `SQLITE_THREADSAFE=0` to avoid Apple zone-allocator and pthread dependencies.
-`sqlite3_close` and `sqlite3_close_v2` are not yet supported by the native
-backend; the smoke test finalizes its statement but deliberately does not close
-the database handle.  True VLA support remains a separate compiler milestone.
+Both `sqlite3_close` and `sqlite3_close_v2` are exercised by the smoke test.
+True VLA and pthread support remain separate compiler milestones.
 
 ```sh
 targets/build_sqlite.sh
