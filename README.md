@@ -140,6 +140,25 @@ output, or configuration locations.  This verifies reduced libcurl and CLI
 builds plus a loopback HTTP round trip; it does not claim TLS, IPv6, or
 threaded-resolver support.
 
+## SQLite 3.55.0 — core library and query smoke test
+
+The official SQLite 3.55.0 amalgamation is kept outside the repository at
+`../sqlite/sqlite-amalgamation-3550000` (or override it with `SQLITE_DIR`).
+`targets/build_sqlite.sh` compiles the complete `sqlite3.c`, including JSON,
+with pycc and links a small program with `ld`.  The smoke test opens an
+in-memory database, creates and populates a table, runs a `SELECT`, and verifies
+that the returned value is 42.
+
+The initial target uses standard malloc, POSIX locking, and
+`SQLITE_THREADSAFE=0` to avoid Apple zone-allocator and pthread dependencies.
+`sqlite3_close` and `sqlite3_close_v2` are not yet supported by the native
+backend; the smoke test finalizes its statement but deliberately does not close
+the database handle.  True VLA support remains a separate compiler milestone.
+
+```sh
+targets/build_sqlite.sh
+```
+
 ## TCC conformance corpus
 
 TinyCC's test sources are used as external test data, not as a compiler

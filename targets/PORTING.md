@@ -98,3 +98,16 @@ sources under `src` with pycc, and links the full CLI plus `targets/curl_smoke.c
 It verifies `curl --version`, a libcurl initialize/easy-handle/version smoke
 run, and a loopback HTTP round trip with status 0.  TLS, IPv6, and
 threaded-resolver support are not claimed.
+
+## SQLite 3.55.0 — native core and query smoke test
+
+The official SQLite 3.55.0 amalgamation is built with pycc by
+`targets/build_sqlite.sh`, including JSON.  The target uses standard malloc,
+POSIX locking, and `SQLITE_THREADSAFE=0`; it does not require Apple zone
+allocator or pthread support.  The smoke program creates and populates an
+in-memory table, executes a `SELECT`, and verifies the returned value 42.
+
+`sqlite3_close` and `sqlite3_close_v2` still fail in the native backend and are
+not part of the passing smoke test.  The test finalizes its statement but leaves
+the database handle open until process exit.  True VLA support remains a
+separate milestone.
