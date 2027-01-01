@@ -61,21 +61,27 @@ The native backend is deliberately bounded and is not yet a complete ISO C
 compiler.  It supports:
 
 - macOS arm64 object generation and standard-linker output;
-- scalar integer/pointer and double function definitions and prototypes;
+- scalar integer/pointer, `float`, and `double` function definitions and prototypes;
 - automatic and static locals, global data, aggregates, arrays, and string data;
-- integer and double constants, casts, `sizeof`, and aggregate initialization;
+- integer and floating constants, casts, `sizeof`, and aggregate initialization;
+- C99/C11 features including variable-length arrays, designated initializers,
+  compound literals, `_Alignas`, `_Generic`, `_Static_assert`, wide strings,
+  and a subset of atomic builtins;
 - arithmetic, division/remainder, shifts, bitwise operators, comparisons,
   logical operators, conditionals, and compound assignments;
 - assignments, addresses, pointer dereference, member/subscript access, and
   increment/decrement;
 - blocks, returns, `if`, loops, `switch`, `goto`, `break`, and `continue`;
 - direct, indirect, and declared external calls, including function pointers,
-  GOT addresses, and Darwin arm64 variadic stack arguments.
+  GOT addresses, variadic stack arguments, and calls with more than eight
+  total arguments.
 
 The native backend still does **not** implement complete system-header parsing,
-32-bit `float`/`long double` semantics, calls with more than eight total
-arguments, every aggregate ABI case, or the full C/C23 grammar.  The broader C
-frontend can parse and check many more constructs.
+complete 32-bit `float`/`long double` semantics, every aggregate ABI case, the
+full C11 atomic memory model, or the full C/C23 grammar.  The broader C
+frontend can parse and check many more constructs; some supported features,
+such as `__int128`, statement expressions, and `typeof`, are GNU extensions
+rather than ISO C.
 
 ## Building external cJSON
 
@@ -206,6 +212,9 @@ The runner invokes only pycc and the standard linker, applies execution
 timeouts, and compares program output with TCC's checked-in `.expect` files.
 GNU-specific, assembly, and platform-specific tests are excluded from the
 initial portable corpus; failures are recorded separately rather than hidden.
+The latest snapshot is **100 RUN, 11 COMPILE_ERROR, and 1 OUTPUT_MISMATCH**;
+the remaining failures are primarily GNU/driver-specific tests and the
+bounds-checker instrumentation test.
 
 ## Reference drafts
 
@@ -227,6 +236,7 @@ python3 -m unittest discover -s tests -v
 
 The suite separates broad frontend validation from native end-to-end tests.
 Native tests compile and run programs using only pycc and the standard linker.
+The current suite contains **73 tests**.
 
 ## Project porting status
 
