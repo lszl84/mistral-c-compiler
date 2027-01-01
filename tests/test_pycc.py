@@ -57,6 +57,12 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_expressions_and_loops(self):
         self.compile_and_run("native_expressions.c", 11)
 
+    def test_conditional_pointer_type(self):
+        self.compile_and_run("native_conditional_pointer.c", 0)
+
+    def test_conditional_array_bounds(self):
+        self.compile_and_run("native_conditional_bounds.c", 0)
+
     def test_pointer_access(self):
         self.compile_and_run("native_pointer.c", 8)
 
@@ -66,8 +72,17 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_bitfield_layout_and_access(self):
         self.compile_and_run("native_bitfields.c", 0)
 
+    def test_bitfield_increment_and_decrement(self):
+        self.compile_and_run("native_bitfield_inc_dec.c", 0)
+
+    def test_bitfield_integer_promotions(self):
+        self.compile_and_run("native_bitfield_promotions.c", 0)
+
     def test_integer_to_double_conversion(self):
         self.compile_and_run("native_double_convert.c", 0)
+
+    def test_float_nan_and_conditional(self):
+        self.compile_and_run("native_float_semantics.c", 0)
 
     def test_int64_literal_and_division(self):
         self.compile_and_run("native_int64.c", 0)
@@ -78,11 +93,32 @@ class NativeEndToEndTests(unittest.TestCase):
     def test_sizeof_array_layout(self):
         self.compile_and_run("native_sizeof.c", 0)
 
+    def test_darwin_passwd_layout(self):
+        self.compile_and_run("native_passwd.c", 0)
+
+    def test_compound_literal_array_length(self):
+        self.compile_and_run("native_compound_literal.c", 0)
+
+    def test_atomic_threads(self):
+        self.compile_and_run("native_atomic_threads.c", 0)
+
+    def test_int128_arithmetic(self):
+        self.compile_and_run("native_int128.c", 0)
+
+    def test_unsigned_conversions(self):
+        self.compile_and_run("native_unsigned_convert.c", 0)
+
+    def test_float_constants(self):
+        self.compile_and_run("native_float_constants.c", 0)
+
     def test_small_aggregate_abi(self):
         self.compile_and_run("native_aggregate_abi.c", 0)
 
     def test_large_aggregate_abi(self):
         self.compile_and_run("native_large_aggregate.c", 0)
+
+    def test_large_argument_copy(self):
+        self.compile_and_run("native_large_argument_copy.c", 0)
 
     def test_aggregate_varargs(self):
         self.compile_and_run("native_va_aggregate.c", 0)
@@ -92,6 +128,15 @@ class NativeEndToEndTests(unittest.TestCase):
 
     def test_integer_promotions(self):
         self.compile_and_run("native_promotions.c", 0)
+
+    def test_old_style_function_parameters(self):
+        self.compile_and_run("native_old_style.c", 0)
+
+    def test_builtin_expect(self):
+        self.compile_and_run("native_builtin_expect.c", 0)
+
+    def test_comparison_promotions(self):
+        self.compile_and_run("native_comparison_promotions.c", 0)
 
     def test_brace_elision(self):
         self.compile_and_run("native_brace_elision.c", 0)
@@ -116,6 +161,12 @@ class NativeEndToEndTests(unittest.TestCase):
 
     def test_nginx_compatibility_regressions(self):
         self.compile_and_run("native_nginx_compat.c", 0)
+
+    def test_identifier_scopes(self):
+        self.compile_and_run("native_identifier_scopes.c", 0)
+
+    def test_symbol_shadowing(self):
+        self.compile_and_run("native_symbol_shadowing.c", 0)
 
     def test_macro_expansion_and_stack(self):
         self.compile_and_run("native_macros.c", 0)

@@ -63,13 +63,13 @@ targets/build_cjson.sh
 build/cjson/cjson_test
 ```
 
-The complete test suite passes with 56 tests, including automated cJSON, native
+The complete test suite passes with 73 tests, including automated cJSON, native
 semantics, VLA, and compatibility regressions.  `tools/tcc_conformance.py`
 additionally runs the portable TinyCC execution corpus with per-test timeouts
-and expected-output comparisons.  The latest snapshot has 95 `RUN`, 14
-`COMPILE_ERROR`, and 3 `OUTPUT_MISMATCH` results.  All TinyCC VLA cases pass.
-The remaining failures are principally GNU/driver-specific tests, two semantic
-conversion/promotion mismatches, and the bounds-checker instrumentation test.
+and expected-output comparisons.  The latest snapshot has 100 `RUN`, 11
+`COMPILE_ERROR`, and 1 `OUTPUT_MISMATCH` results.  All TinyCC VLA cases pass.
+The remaining failures are principally GNU/driver-specific tests and the
+bounds-checker instrumentation test.
 
 ## zlib — built and tested successfully
 
@@ -122,4 +122,17 @@ round trip using the kqueue event method.
 
 ```sh
 targets/build_nginx.sh
+```
+
+## PostgreSQL 18.7 — full native build
+
+`targets/build_postgresql.sh` builds official PostgreSQL 18.7 with pycc and
+`ld`, with ICU, readline, and zlib enabled.  It uses the external zlib source
+and Homebrew's arm64 readline/ICU dependencies, stages a test installation,
+and runs the complete upstream `parallel_schedule` regression suite.  The
+verified build passes all 235 tests.  The script also records the source
+archive checksum and the pycc-only compiler/linker build path.
+
+```sh
+targets/build_postgresql.sh
 ```

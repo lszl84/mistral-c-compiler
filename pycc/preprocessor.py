@@ -17,7 +17,7 @@ import sys
 from typing import Iterable
 
 from .errors import CompileError, Diagnostic, SourceLocation
-from .darwin_constants import ERRNO_CONSTANTS, POSIX_CONSTANTS
+from .darwin_constants import ERRNO_CONSTANTS, POSIX_CONSTANTS, STDINT_CONSTANTS, ZLIB_CONSTANTS
 from .lexer import Lexer, Token
 
 
@@ -87,6 +87,15 @@ class Preprocessor:
             "NULL": "((void *)0)", "EXIT_SUCCESS": "0", "EXIT_FAILURE": "1",
             "EOF": "(-1)", "SEEK_SET": "0", "SEEK_CUR": "1", "SEEK_END": "2",
             "RAND_MAX": "2147483647", "true": "1", "false": "0",
+            "DBL_MAX": "1.7976931348623157e+308",
+            "DBL_MIN": "2.2250738585072014e-308",
+            "DBL_EPSILON": "2.220446049250313e-16",
+            "FLT_MAX": "3.402823466e+38F",
+            "FLT_MIN": "1.175494351e-38F",
+            "FLT_EPSILON": "1.192092896e-7F",
+            "NAN": "(0.0/0.0)", "INFINITY": "(1.0/0.0)",
+            "HUGE_VAL": "(1.0/0.0)", "HUGE_VALF": "(1.0F/0.0F)",
+            "HUGE_VALL": "(1.0L/0.0L)",
             "errno": "(*(__error()))",
         }.items():
             self.macros[name] = self._object_macro(name, text)
@@ -111,6 +120,23 @@ class Preprocessor:
             "__SIZE_TYPE__": "unsigned long",
         }.items():
             self.macros[name] = self._object_macro(name, text)
+        for bits, modifier in ((8, "hh"), (16, "h"), (32, ""), (64, "ll")):
+            for name, conversion in (("d", "d"), ("i", "i"), ("o", "o"),
+                                     ("u", "u"), ("x", "x"), ("X", "X")):
+                text = f'"{modifier}{conversion}"'
+                self.macros[f"PRI{name}{bits}"] = self._object_macro(f"PRI{name}{bits}", text)
+                self.macros[f"SCN{name}{bits}"] = self._object_macro(f"SCN{name}{bits}", text)
+                for family in ("LEAST", "FAST"):
+                    alias = f"PRI{name}{family}{bits}"
+                    self.macros[alias] = self._object_macro(alias, text)
+                    alias = f"SCN{name}{family}{bits}"
+                    self.macros[alias] = self._object_macro(alias, text)
+        for name, conversion in (("d", "d"), ("i", "i"), ("o", "o"),
+                                 ("u", "u"), ("x", "x"), ("X", "X")):
+            for prefix, modifier in (("PTR", "l"), ("MAX", "j")):
+                text = f'"{modifier}{conversion}"'
+                self.macros[f"PRI{name}{prefix}"] = self._object_macro(f"PRI{name}{prefix}", text)
+                self.macros[f"SCN{name}{prefix}"] = self._object_macro(f"SCN{name}{prefix}", text)
         for name, text in {
             "UINT32_MAX": "4294967295U", "UINT16_MAX": "65535U",
             "INT64_MAX": "9223372036854775807L", "UINT64_MAX": "18446744073709551615UL",
@@ -120,7 +146,8 @@ class Preprocessor:
             "SOCK_STREAM": "1", "SOCK_DGRAM": "2", "SOCK_RAW": "3",
             "SOL_SOCKET": "0xffff", "SO_REUSEADDR": "0x0004", "SO_NOSIGPIPE": "0x1022",
             "SO_KEEPALIVE": "0x0008", "O_EXCL": "0x00000800",
-            "SIGPIPE": "13", "SIG_DFL": "0", "SIG_IGN": "1",
+            "SIGPIPE": "13", "SIG_DFL": "((void (*)(int))0)", "SIG_IGN": "((void (*)(int))1)",
+            "SIG_ERR": "((void (*)(int))-1)", "SIG_HOLD": "((void (*)(int))5)",
             "EINVAL": "22", "EAGAIN": "35", "EWOULDBLOCK": "35", "EINTR": "4", "ENOMEM": "12",
             "EINPROGRESS": "36", "EALREADY": "37", "ECONNRESET": "54",
             "ENOTCONN": "57", "EPIPE": "32", "EBADF": "9", "ENOENT": "2",
@@ -162,6 +189,21 @@ class Preprocessor:
             self.macros[name] = self._object_macro(name, str(value))
         for name, value in POSIX_CONSTANTS.items():
             self.macros[name] = self._object_macro(name, str(value))
+        for name, value in STDINT_CONSTANTS.items():
+            if name in self.macros:
+                continue
+            text = str(value)
+            if name.startswith("UINT") and value > 0x7fffffff:
+                text += "U" if value <= 0xffffffff else "UL"
+            elif name.startswith("INT64"):
+                text += "L"
+            self.macros[name] = self._object_macro(name, text)
+        for name, value in ZLIB_CONSTANTS.items():
+            if name not in self.macros:
+                text = str(value) if value >= 0 else f"({value})"
+                self.macros[name] = self._object_macro(name, text)
+        for name in ("HUGE_VAL", "HUGE_VALF", "HUGE_VALL"):
+            self.macros[name] = self._object_macro(name, "INFINITY")
         self.macros["sa_handler"] = self._object_macro("sa_handler", "__sigaction_u.__sa_handler")
         self.macros["sa_sigaction"] = self._object_macro("sa_sigaction", "__sigaction_u.__sa_sigaction")
         self.define_directive("va_start(ap, last) __builtin_va_start(ap, last)", 1)
@@ -181,6 +223,14 @@ class Preprocessor:
             "(a)->s6_addr[10] | (a)->s6_addr[11] | (a)->s6_addr[12] | (a)->s6_addr[13] | "
             "(a)->s6_addr[14] | (a)->s6_addr[15]) == 0)", 1)
         self.define_directive("_W_INT(w) (w)", 1)
+        self.define_directive("S_ISBLK(m) (((m) & S_IFMT) == S_IFBLK)", 1)
+        self.define_directive("S_ISCHR(m) (((m) & S_IFMT) == S_IFCHR)", 1)
+        self.define_directive("S_ISDIR(m) (((m) & S_IFMT) == S_IFDIR)", 1)
+        self.define_directive("S_ISFIFO(m) (((m) & S_IFMT) == S_IFIFO)", 1)
+        self.define_directive("S_ISREG(m) (((m) & S_IFMT) == S_IFREG)", 1)
+        self.define_directive("S_ISLNK(m) (((m) & S_IFMT) == S_IFLNK)", 1)
+        self.define_directive("S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)", 1)
+        self.define_directive("S_ISWHT(m) (((m) & S_IFMT) == S_IFWHT)", 1)
         self.define_directive("WTERMSIG(x) ((x) & 127)", 1)
         self.define_directive("WEXITSTATUS(x) (((x) >> 8) & 0xff)", 1)
         self.define_directive("WSTOPSIG(x) ((x) >> 8)", 1)
@@ -204,7 +254,10 @@ class Preprocessor:
         self.define_directive(
             "EV_SET(kevp, a, b, c, d, e, f) ((kevp)->ident = (a), (kevp)->filter = (b), "
             "(kevp)->flags = (c), (kevp)->fflags = (d), (kevp)->data = (e), (kevp)->udata = (f))", 1)
+        self.define_directive("pg_attribute_aligned(a) _Alignas(a)", 1)
+        self.define_directive("pg_attribute_packed()", "", 1)
         self.define_directive("signbit(X) ((X)<0 || ((X)==0 && 1.0/(X)<0))", 1)
+        self.define_directive("isnan(X) ((X)!=(X))", 1)
         for name, suffix in {
             "INT8_C": "", "UINT8_C": "", "INT16_C": "", "UINT16_C": "",
             "INT32_C": "", "UINT32_C": "U", "INT64_C": "L", "UINT64_C": "UL",
@@ -216,6 +269,10 @@ class Preprocessor:
             "_PTHREAD_MUTEX_SIG_init", "0x32AAABA7")
         self.macros["PTHREAD_MUTEX_INITIALIZER"] = self._object_macro(
             "PTHREAD_MUTEX_INITIALIZER", "{_PTHREAD_MUTEX_SIG_init, {0}}")
+        self.macros["_PTHREAD_ONCE_SIG_init"] = self._object_macro(
+            "_PTHREAD_ONCE_SIG_init", "0x30B1BCBA")
+        self.macros["PTHREAD_ONCE_INIT"] = self._object_macro(
+            "PTHREAD_ONCE_INIT", "{_PTHREAD_ONCE_SIG_init, {0}}")
         for name, text in {
             "PTHREAD_MUTEX_RECURSIVE": "2", "PTHREAD_CREATE_JOINABLE": "1",
             "PTHREAD_CREATE_DETACHED": "2",
@@ -424,7 +481,7 @@ class Preprocessor:
                     source = handle.read()
             except OSError as error:
                 self.error(str(error), 1)
-            prefix = source[:4000]
+            prefix = source[:20000]
             guard = re.search(r'#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)', prefix)
             if guard is None:
                 guard = re.search(r'#\s*if\s+!\s*defined\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)', prefix)
@@ -437,7 +494,7 @@ class Preprocessor:
                 source = handle.read()
         except OSError as error:
             self.error(str(error), 1)
-        if re.search(r'#\s*pragma\s+once', source[:4000]):
+        if re.search(r'#\s*pragma\s+once', source[:20000]):
             self.once_files.add(path)
         child = Preprocessor(source, path, self.include_dirs)
         # Macros, include guards, diagnostics, and collected system headers are
@@ -811,10 +868,11 @@ class Preprocessor:
                         result.extend(pasted)
                         result.extend(right_tokens[1:])
                     else:
-                        # An empty argument removes the paste operator; it
-                        # must not paste the left token with the following
-                        # replacement token.
-                        result.append(left)
+                        # GNU C's `, ##__VA_ARGS__` extension removes the
+                        # comma when the variadic argument list is empty.
+                        # Other empty pastes retain the left token.
+                        if left.value != ",":
+                            result.append(left)
                     i += 2
                     continue
                 if right_tokens:

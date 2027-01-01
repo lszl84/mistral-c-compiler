@@ -32,13 +32,18 @@ class InitializerFlattener:
 
     @staticmethod
     def aggregate(typ: Type | None) -> bool:
-        return typ is not None and typ.kind in {"struct", "union", "array"}
+        return (typ is not None and typ.kind in {"struct", "union", "array"} and
+                not (typ.kind == "struct" and typ.name == "__int128"))
+
+    @staticmethod
+    def int128(typ: Type | None) -> bool:
+        return typ is not None and typ.kind == "struct" and typ.name == "__int128"
 
     def type_at_path(self, typ: Type | None, path: Path) -> Type | None:
         typ = self.resolve(typ)
         for kind, value in path:
             typ = self.resolve(typ)
-            if typ is None:
+            if typ is None or self.int128(typ):
                 return None
             if kind == "index":
                 if typ.kind != "array":
@@ -63,6 +68,8 @@ class InitializerFlattener:
         typ = self.resolve(typ)
         if typ is None:
             return None
+        if self.int128(typ):
+            return path
         if typ.kind == "array":
             length = self.array_length(typ)
             if length == 0:
@@ -130,7 +137,7 @@ class InitializerFlattener:
 
     def field_path(self, typ: Type | None, name: str) -> tuple[int, ...] | None:
         typ = self.resolve(typ)
-        if typ is None or typ.kind not in {"struct", "union"}:
+        if typ is None or self.int128(typ) or typ.kind not in {"struct", "union"}:
             return None
         fields = typ.fields or []
         for index, field in enumerate(fields):

@@ -94,6 +94,7 @@ class Declarator:
     bitfield_width: Expr | None = None
     line: int = 1
     column: int = 1
+    alignment: Any = None
 
 
 @dataclass
@@ -146,6 +147,7 @@ class FunctionDef:
     variadic: bool = False
     line: int = 1
     column: int = 1
+    old_style: bool = False
 
 
 @dataclass

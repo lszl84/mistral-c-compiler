@@ -13,9 +13,11 @@ from .preprocessor import Preprocessed
 
 STORAGE = {
     "typedef", "extern", "static", "auto", "register", "inline", "_Noreturn",
-    "_Thread_local", "constexpr", "_Alignas", "alignas",
+    "_Thread_local", "constexpr", "_Alignas", "alignas", "__inline__", "__inline",
+    "__forceinline",
 }
-QUALIFIERS = {"const", "volatile", "restrict", "_Atomic"}
+QUALIFIERS = {"const", "volatile", "restrict", "_Atomic", "__const", "__const__",
+              "__volatile", "__volatile__", "__restrict", "__restrict__"}
 BASE_WORDS = {
     "void", "_Bool", "char", "short", "int", "long", "signed",
     "unsigned", "float", "double", "_Complex", "_Imaginary", "__int128",
@@ -38,15 +40,15 @@ BUILTIN_TYPEDEFS = {
     "int_fast32_t", "int_fast64_t", "uint_fast8_t", "uint_fast16_t",
     "uint_fast32_t", "uint_fast64_t", "FILE", "va_list", "__builtin_va_list",
     "time_t", "clock_t", "tm", "off_t", "pid_t", "mode_t", "dev_t", "ino_t",
-    "nlink_t", "uid_t", "gid_t", "socklen_t", "sa_family_t", "pthread_t",
+    "nlink_t", "uid_t", "gid_t", "key_t", "socklen_t", "sa_family_t", "pthread_t",
     "pthread_mutex_t", "pthread_mutexattr_t", "pthread_cond_t",
     "pthread_condattr_t", "pthread_rwlock_t", "pthread_key_t", "pthread_once_t",
     "wchar_t", "wint_t", "mbstate_t", "fpos_t", "div_t", "ldiv_t", "lldiv_t",
-    "clockid_t", "sigset_t", "siginfo_t", "ucontext_t", "regmatch_t", "regex_t", "DIR",
+    "clockid_t", "locale_t", "nl_item", "wctype_t", "wctrans_t", "sigset_t", "siginfo_t", "ucontext_t", "regmatch_t", "regex_t", "DIR",
     "sig_atomic_t", "in_addr_t", "in_port_t", "rlim_t", "u_char", "u_short",
-    "u_int", "u_long", "caddr_t", "glob_t", "wordexp_t", "pthread_attr_t", "pthread_barrier_t", "sem_t",
-    "aio_addr", "aio_cb", "stat", "timespec", "timeval", "timezone",
-    "jmp_buf", "sigjmp_buf", "fd_set",
+    "u_int", "u_long", "caddr_t", "glob_t", "wordexp_t", "pthread_attr_t", "sem_t",
+    "aio_addr", "aio_cb", "timespec", "timeval", "timezone",
+    "jmp_buf", "sigjmp_buf", "fd_set", "char16_t", "char32_t",
 }
 
 
@@ -57,7 +59,10 @@ class Parser:
         self.includes = parsed.includes
         self.pragmas = parsed.pragmas
         self.i = 0
-        self.typedef_scopes: list[set[str]] = [set()]
+        # C ordinary identifiers (variables, functions, typedefs, and enum
+        # constants) share one namespace.  Each scope records the kind of the
+        # nearest declaration so an inner declaration shadows outer ones.
+        self.ordinary_scopes: list[dict[str, str]] = [{}]
 
     # ---- token helpers -------------------------------------------------
     def peek(self, value: str | None = None, kind: str | None = None, offset: int = 0) -> bool:
@@ -107,7 +112,12 @@ class Parser:
         if not self.peek(kind="IDENT", offset=offset):
             return False
         name = self.tokens[self.i + offset].value
-        return any(name in scope for scope in reversed(self.typedef_scopes)) or name in BUILTIN_TYPEDEFS
+        # Look through the nearest declaration in C's shared ordinary-
+        # identifier namespace.  Built-in typedefs are fallback declarations.
+        for scope in reversed(self.ordinary_scopes):
+            if name in scope:
+                return scope[name] == "typedef"
+        return name in BUILTIN_TYPEDEFS
 
     def is_type_start(self, offset: int = 0) -> bool:
         if offset >= len(self.tokens) - self.i:
@@ -130,7 +140,12 @@ class Parser:
     def parse_qualifiers(self) -> list[str]:
         result: list[str] = []
         while self.peek() and self.tokens[self.i].value in QUALIFIERS:
-            result.append(self.take().value)
+            value = self.take().value
+            result.append({
+                "__const": "const", "__const__": "const",
+                "__volatile": "volatile", "__volatile__": "volatile",
+                "__restrict": "restrict", "__restrict__": "restrict",
+            }.get(value, value))
             # _Atomic(type-name) is accepted as a qualifier for compatibility;
             # the semantic layer retains the spelling rather than trying to
             # model atomic operations as ordinary scalar types.
@@ -152,7 +167,7 @@ class Parser:
             while not self.peek("}"):
                 if self.peek(kind="EOF"):
                     self.error(f"unterminated {kind} definition", start)
-                declaration = self.parse_declaration(allow_bitfields=True)
+                declaration = self.parse_declaration(allow_bitfields=True, register_names=False)
                 if not declaration.declarators and declaration.spec.base.kind in {"struct", "union"}:
                     fields.append(Field("<anonymous>", declaration.spec.base, None,
                                         declaration.line, declaration.column))
@@ -184,6 +199,7 @@ class Parser:
                 if not self.peek(kind="IDENT"):
                     self.error("expected enumerator name", self.tokens[self.i])
                 enumerator = self.take().value
+                self.register_value(enumerator)
                 value = None
                 if self.accept("="):
                     value = self.parse_conditional()
@@ -211,6 +227,7 @@ class Parser:
         bool_seen = False
         complex_seen = False
         imaginary_seen = False
+        int128_seen = False
         alignment = None
 
         while self.peek():
@@ -310,7 +327,7 @@ class Parser:
                     if value == "_Imaginary":
                         imaginary_seen = True
                 elif value == "__int128":
-                    long_count = 2
+                    int128_seen = True
                 continue
             if value == "int":
                 self.take()
@@ -342,6 +359,10 @@ class Parser:
                 self.error("invalid combination with struct/union/enum/typedef", start)
             return DeclSpec(base, storage, qualifiers, start.line, start.column, alignment=alignment)
 
+        if int128_seen and any([long_count, short_seen, char_seen,
+                                double_seen, float_seen, void_seen, bool_seen,
+                                complex_seen, imaginary_seen]):
+            self.error("invalid type specifier for __int128", start)
         if void_seen and any([signed is not None, long_count, short_seen, char_seen,
                               double_seen, float_seen, bool_seen, complex_seen]):
             self.error("invalid type specifier for void", start)
@@ -365,6 +386,14 @@ class Parser:
             base_kind = "float" if float_seen else "long_double" if long_count else "double"
             kind = base_kind + ("_imaginary" if imaginary_seen else "_complex")
             return DeclSpec(Type(kind), storage, qualifiers, start.line, start.column, alignment=alignment)
+        if int128_seen:
+            if signed is None:
+                signed = True
+            return DeclSpec(Type("struct", name="__int128", signed=signed, fields=[
+                Field("low", Type("long", signed=False)),
+                Field("high", Type("long", signed=False)),
+            ], definition=True), storage, qualifiers, start.line, start.column,
+                alignment=alignment)
         if double_seen:
             if long_count > 1:
                 self.error("invalid long long double", start)
@@ -406,6 +435,7 @@ class Parser:
             pointers.append(tuple(self.parse_qualifiers()))
         direct: Any = None
         name: str | None = None
+        alignment = None
         if self.peek(kind="IDENT") and self.tokens[self.i].value not in STORAGE | QUALIFIERS | BASE_WORDS:
             name = self.take().value
             direct = name
@@ -443,16 +473,30 @@ class Parser:
                 params, variadic, unspecified = self.parse_parameter_list()
                 direct = ("suffix", direct, "function", params, variadic, unspecified)
                 continue
+            if self.peek("_Alignas") or self.peek("alignas"):
+                self.take()
+                self.expect("(")
+                if self.is_type_start():
+                    alignment = ("type", self.parse_type_name())
+                else:
+                    alignment = ("expr", self.parse_conditional())
+                self.expect(")")
+                continue
             break
-        return Declarator(name, pointers, direct, line=start.line, column=start.column)
+        return Declarator(name, pointers, direct, line=start.line, column=start.column,
+                          alignment=alignment)
 
     def parse_parameter_list(self) -> tuple[list[Param], bool, bool]:
-        # The opening parenthesis has already been consumed.
+        # The opening parenthesis has already been consumed.  A function
+        # prototype has its own scope, which ends at the closing parenthesis.
+        self.ordinary_scopes.append({})
         if self.accept(")"):
+            self.ordinary_scopes.pop()
             return [], False, True
         if self.peek("void") and self.peek(")", offset=1):
             self.take()
             self.take()
+            self.ordinary_scopes.pop()
             return [], False, False
         params: list[Param] = []
         variadic = False
@@ -460,39 +504,47 @@ class Parser:
             if self.accept("..."):
                 variadic = True
                 self.expect(")")
+                self.ordinary_scopes.pop()
                 break
             # Old-style identifier parameter lists are accepted as int parameters.
             if self.peek(kind="IDENT") and not self.is_type_start() and self.peek(",", offset=1) or \
                     self.peek(kind="IDENT") and not self.is_type_start() and self.peek(")", offset=1):
                 name = self.take().value
+                self.register_value(name)
                 params.append(Param(name, Type("int", signed=True), line=self.tokens[self.i - 1].line))
             else:
                 spec = self.parse_decl_spec()
                 declarator = self.parse_declarator(True)
-                resolved = resolve_declarator(declarator, spec.base, spec.qualifiers, alignment=spec.alignment)
+                resolved = resolve_declarator(declarator, spec.base, spec.qualifiers, alignment=declarator.alignment or spec.alignment)
                 declarator.resolved_type = resolved
                 name = decl_name(declarator)
+                self.register_value(name)
                 params.append(Param(name, resolved, declarator, line=spec.line, column=spec.column))
                 if "typedef" in spec.storage:
                     self.error("typedef is not allowed in a parameter declaration", self.tokens[self.i - 1])
             if self.accept(","):
                 continue
             self.expect(")")
+            self.ordinary_scopes.pop()
             break
         return params, variadic, False
 
     def parse_type_name(self) -> Type:
         spec = self.parse_decl_spec()
         declarator = self.parse_declarator(True)
-        return resolve_declarator(declarator, spec.base, spec.qualifiers, alignment=spec.alignment)
+        return resolve_declarator(declarator, spec.base, spec.qualifiers, alignment=declarator.alignment or spec.alignment)
 
-    def register_typedefs(self, declaration: Declaration) -> None:
-        if "typedef" not in declaration.spec.storage:
+    def register_declaration_name(self, declarator: Declarator, spec: DeclSpec,
+                                  register_names: bool = True) -> None:
+        name = decl_name(declarator)
+        if not name or not register_names:
             return
-        for declarator in declaration.declarators:
-            name = decl_name(declarator)
-            if name:
-                self.typedef_scopes[-1].add(name)
+        kind = "typedef" if "typedef" in spec.storage else "value"
+        self.ordinary_scopes[-1][name] = kind
+
+    def register_value(self, name: str | None) -> None:
+        if name:
+            self.ordinary_scopes[-1][name] = "value"
 
     def parse_initializer(self) -> Init:
         tok = self.tokens[self.i]
@@ -530,7 +582,8 @@ class Parser:
         self.expect("}")
         return result
 
-    def parse_declaration(self, allow_bitfields: bool = False) -> Declaration:
+    def parse_declaration(self, allow_bitfields: bool = False,
+                          register_names: bool = True) -> Declaration:
         spec = self.parse_decl_spec()
         start = spec
         if self.accept(";"):
@@ -542,7 +595,8 @@ class Parser:
                 declarator = Declarator(line=start.line, column=start.column)
             else:
                 declarator = self.parse_declarator(False)
-            declarator.resolved_type = resolve_declarator(declarator, spec.base, spec.qualifiers, alignment=spec.alignment)
+            declarator.resolved_type = resolve_declarator(declarator, spec.base, spec.qualifiers, alignment=declarator.alignment or spec.alignment)
+            self.register_declaration_name(declarator, spec, register_names)
             if allow_bitfields and self.accept(":"):
                 if self.peek(";") or self.peek(","):
                     self.error("expected bit-field width", self.tokens[self.i])
@@ -555,14 +609,12 @@ class Parser:
             if not self.accept(","):
                 break
         self.expect(";")
-        declaration = Declaration(spec, declarators, initializers, start.line, start.column)
-        self.register_typedefs(declaration)
-        return declaration
+        return Declaration(spec, declarators, initializers, start.line, start.column)
 
     # ---- statements ----------------------------------------------------
     def parse_block(self) -> Stmt:
         start = self.expect("{")
-        self.typedef_scopes.append(set())
+        self.ordinary_scopes.append({})
         children: list[Any] = []
         while not self.peek("}"):
             if self.peek(kind="EOF"):
@@ -572,7 +624,7 @@ class Parser:
             else:
                 children.append(self.parse_statement())
         self.expect("}")
-        self.typedef_scopes.pop()
+        self.ordinary_scopes.pop()
         return self.stmt("block", children, start)
 
     def parse_statement(self) -> Stmt:
@@ -582,6 +634,30 @@ class Parser:
             return self.parse_block()
         if value == ";":
             self.take()
+            return self.stmt("empty", tok=tok)
+        if value in {"__asm__", "__asm", "asm"}:
+            # PostgreSQL's generic compiler barrier uses an empty asm statement
+            # with a memory clobber.  Accept only that no-code form and the
+            # architecture's explicit no-code barrier/delay instructions;
+            # other assembly remains an explicit unsupported construct.
+            self.take()
+            if self.peek("__volatile__") or self.peek("volatile"):
+                self.take()
+            self.expect("(")
+            if not self.peek(kind="STRING"):
+                self.error("only empty compiler-barrier asm is supported", self.tokens[self.i])
+            literal = self.take().value
+            normalized = " ".join(literal[1:-1].replace("\\n", " ").replace(";", " ").split())
+            if normalized not in {"", "isb", "nop", "pause", "rep nop", "dmb", "dsb"}:
+                self.error("only empty or barrier asm is supported", self.tokens[self.i - 1])
+            if self.peek(":"):
+                while not self.peek(")"):
+                    self.take()
+            self.expect(")")
+            if self.accept(":"):
+                while not self.peek(";"):
+                    self.take()
+            self.expect(";")
             return self.stmt("empty", tok=tok)
         if value == "if":
             self.take()
@@ -609,7 +685,7 @@ class Parser:
         if value == "for":
             self.take()
             self.expect("(")
-            self.typedef_scopes.append(set())
+            self.ordinary_scopes.append({})
             if self.is_type_start():
                 init: Any = self.parse_declaration()
             else:
@@ -624,7 +700,7 @@ class Parser:
             increment = None if self.peek(")") else self.parse_expression()
             self.expect(")")
             body = self.parse_statement()
-            self.typedef_scopes.pop()
+            self.ordinary_scopes.pop()
             return self.stmt("for", [init, condition, increment, body], tok)
         if value == "switch":
             self.take()
@@ -812,15 +888,41 @@ class Parser:
                 self.expect(",")
                 if not self.peek(kind="IDENT"):
                     self.error("expected member name in offsetof", self.tokens[self.i])
-                member = self.take().value
-                while self.accept("."):
-                    if not self.peek(kind="IDENT"):
-                        self.error("expected member name in offsetof", self.tokens[self.i])
-                    member += "." + self.take().value
+                first_member = self.take().value
+                member = first_member
+                member_path = [("field", first_member)]
+                while True:
+                    if self.accept("."):
+                        if not self.peek(kind="IDENT"):
+                            self.error("expected member name in offsetof", self.tokens[self.i])
+                        component = self.take().value
+                        member += "." + component
+                        member_path.append(("field", component))
+                        continue
+                    if self.accept("["):
+                        index = self.parse_conditional()
+                        self.expect("]")
+                        member_path.append(("index", index))
+                        member += "[]"
+                        continue
+                    break
                 self.expect(")")
-                return self.expr("offsetof", tok=tok, type_name=type_value, member=member)
+                return self.expr("offsetof", tok=tok, type_name=type_value, member=member,
+                                 member_path=member_path)
             return self.expr("name", tok.value, tok=tok)
         if tok.value == "(":
+            if self.accept("{"):
+                statements: list[Stmt] = []
+                while not self.peek("}"):
+                    if self.peek(kind="EOF"):
+                        self.error("unterminated statement expression", tok)
+                    if self.is_type_start():
+                        statements.append(self.parse_declaration())
+                    else:
+                        statements.append(self.parse_statement())
+                self.expect("}")
+                self.expect(")")
+                return self.expr("stmt_expr", children=statements, tok=tok)
             expression = self.parse_expression()
             self.expect(")")
             return expression
@@ -851,6 +953,7 @@ class Parser:
             return Declaration(spec, line=spec.line, column=spec.column)
         first = self.parse_declarator(False)
         first.resolved_type = resolve_declarator(first, spec.base, spec.qualifiers, alignment=spec.alignment)
+        self.register_declaration_name(first, spec)
         old_style_params = False
         if first.resolved_type.kind == "function":
             old_suffix = find_function_suffix(first.direct)
@@ -858,6 +961,12 @@ class Parser:
                                     all(param.declarator is None for param in old_suffix[3]))
         if first.resolved_type.kind == "function" and (
                 self.peek("{") or (old_style_params and self.is_type_start())):
+            # Parameters of a function definition remain visible in its body.
+            self.ordinary_scopes.append({})
+            suffix = find_function_suffix(first.direct)
+            definition_params = suffix[3] if suffix is not None else []
+            for param in definition_params:
+                self.register_value(param.name)
             # K&R-style parameter declarations may occur between the
             # declarator and the opening brace.
             if not self.peek("{"):
@@ -891,8 +1000,9 @@ class Parser:
             else:
                 variadic = False
             name = decl_name(first) or "<anonymous>"
+            self.ordinary_scopes.pop()
             return FunctionDef(name, function_type.return_type, params, body, spec,
-                               first, variadic, spec.line, spec.column)
+                               first, variadic, spec.line, spec.column, old_style_params)
         declarators = [first]
         initializers: list[Init | None] = []
         if self.accept("="):
@@ -901,16 +1011,15 @@ class Parser:
             initializers.append(None)
         while self.accept(","):
             declarator = self.parse_declarator(False)
-            declarator.resolved_type = resolve_declarator(declarator, spec.base, spec.qualifiers, alignment=spec.alignment)
+            declarator.resolved_type = resolve_declarator(declarator, spec.base, spec.qualifiers, alignment=declarator.alignment or spec.alignment)
+            self.register_declaration_name(declarator, spec)
             initializer = None
             if self.accept("="):
                 initializer = self.parse_initializer()
             declarators.append(declarator)
             initializers.append(initializer)
         self.expect(";")
-        declaration = Declaration(spec, declarators, initializers, spec.line, spec.column)
-        self.register_typedefs(declaration)
-        return declaration
+        return Declaration(spec, declarators, initializers, spec.line, spec.column)
 
     def parse(self) -> Program:
         externals = []

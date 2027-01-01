@@ -9,7 +9,7 @@ from .ast import (Declaration, Expr, Field, FunctionDef, Init, Param, Program,
                   Stmt, Type)
 from .errors import CompileError, SourceLocation
 from .initializer import InitializerFlattener
-from .darwin_constants import POSIX_CONSTANTS
+from .darwin_constants import POSIX_CONSTANTS, STDINT_CONSTANTS
 from .parser import decl_name
 
 
@@ -23,8 +23,12 @@ ATOMIC_VALUE_BUILTINS = {
     "__atomic_fetch_or", "__atomic_fetch_xor", "__atomic_fetch_and", "__atomic_fetch_nand",
     "__atomic_add_fetch", "__atomic_sub_fetch", "__atomic_or_fetch", "__atomic_xor_fetch",
     "__atomic_and_fetch", "__atomic_nand_fetch",
+    "__sync_lock_test_and_set", "__sync_fetch_and_add", "__sync_fetch_and_sub",
+    "__sync_fetch_and_or", "__sync_fetch_and_xor", "__sync_fetch_and_and",
+    "__sync_fetch_and_nand",
 }
-ATOMIC_VOID_BUILTINS = {"__atomic_store_n", "__atomic_thread_fence", "__atomic_signal_fence"}
+ATOMIC_VOID_BUILTINS = {"__atomic_store_n", "__atomic_thread_fence", "__atomic_signal_fence",
+                        "__sync_lock_release", "__sync_synchronize"}
 ATOMIC_INT_BUILTINS = {"__atomic_compare_exchange_n", "__atomic_is_lock_free"}
 
 
@@ -61,6 +65,7 @@ class Checker:
         self._definition_tags: set[tuple] = set()
         self._registered_enums: set[tuple] = set()
         self._normalized_initializers: set[int] = set()
+        self._array_length_walk: set[tuple] = set()
         self.loop_depth = 0
         self.switch_depth = 0
         self._install_builtins()
@@ -84,12 +89,14 @@ class Checker:
             integer_types[f"uint{bits}_t"] = Type(kind, signed=False)
         for name, typ in integer_types.items():
             self.typedefs[0][name] = typ
+        self.typedefs[0]["char16_t"] = Type("short", signed=False)
+        self.typedefs[0]["char32_t"] = Type("int", signed=False)
         self.typedefs[0]["bool"] = Type("bool")
         for name in ("wchar_t", "wint_t", "sigset_t"):
             self.typedefs[0][name] = Type("int", signed=True)
         for name in ("mbstate_t", "fpos_t", "div_t", "ldiv_t", "lldiv_t", "siginfo_t",
                      "ucontext_t", "regmatch_t", "regex_t", "DIR", "glob_t", "wordexp_t",
-                     "pthread_attr_t", "pthread_barrier_t", "sem_t", "aio_addr", "aio_cb",
+                     "pthread_attr_t", "sem_t", "aio_addr", "aio_cb",
                      "stat", "timespec", "timeval", "timezone", "jmp_buf", "sigjmp_buf"):
             self.typedefs[0][name] = Type("struct", name=name)
         for name in ("FILE", "tm"):
@@ -143,7 +150,13 @@ class Checker:
             self.typedefs[0][name] = Type("long", signed=True)
         self.typedefs[0].update({
             "pid_t": Type("int", signed=True),
+            "key_t": Type("int", signed=True),
             "clockid_t": Type("int", signed=True),
+            "locale_t": pointer_to(Type("struct", name="_xlocale")),
+            "nl_item": Type("int", signed=True),
+            "wint_t": Type("int", signed=True),
+            "wctype_t": Type("long", signed=False),
+            "wctrans_t": Type("long", signed=False),
             "mode_t": Type("short", signed=False),
             "dev_t": Type("int", signed=True),
             "nlink_t": Type("short", signed=False),
@@ -170,8 +183,8 @@ class Checker:
         for name in ("uint_least16_t", "uint_fast16_t", "uint_least32_t", "uint_fast32_t", "uint_least64_t", "uint_fast64_t"):
             self.typedefs[0][name] = Type("long", signed=False)
 
-        def install_struct(name: str, fields: list[Field]) -> Type:
-            typ = Type("struct", name=name, fields=fields, definition=True)
+        def install_struct(name: str, fields: list[Field], kind: str = "struct") -> Type:
+            typ = Type(kind, name=name, fields=fields, definition=True)
             self.typedefs[0][name] = typ
             self.tags[0][name] = typ
             return typ
@@ -179,6 +192,48 @@ class Checker:
         def opaque_array(size: int) -> Type:
             return Type("array", element=Type("char"), length=Expr("constant", str(size)))
 
+        install_struct("option", [
+            Field("name", pointer_to(Type("char"))),
+            Field("has_arg", Type("int", signed=True)),
+            Field("flag", pointer_to(Type("int", signed=True))),
+            Field("val", Type("int", signed=True)),
+        ])
+        install_struct("lconv", [
+            Field("decimal_point", pointer_to(Type("char"))),
+            Field("thousands_sep", pointer_to(Type("char"))),
+            Field("grouping", pointer_to(Type("char"))),
+            Field("int_curr_symbol", pointer_to(Type("char"))),
+            Field("currency_symbol", pointer_to(Type("char"))),
+            Field("mon_decimal_point", pointer_to(Type("char"))),
+            Field("mon_thousands_sep", pointer_to(Type("char"))),
+            Field("mon_grouping", pointer_to(Type("char"))),
+            Field("positive_sign", pointer_to(Type("char"))),
+            Field("negative_sign", pointer_to(Type("char"))),
+            Field("int_frac_digits", Type("char", signed=True)),
+            Field("frac_digits", Type("char", signed=True)),
+            Field("p_cs_precedes", Type("char", signed=True)),
+            Field("p_sep_by_space", Type("char", signed=True)),
+            Field("n_cs_precedes", Type("char", signed=True)),
+            Field("n_sep_by_space", Type("char", signed=True)),
+            Field("p_sign_posn", Type("char", signed=True)),
+            Field("n_sign_posn", Type("char", signed=True)),
+            Field("int_p_cs_precedes", Type("char", signed=True)),
+            Field("int_n_cs_precedes", Type("char", signed=True)),
+            Field("int_p_sep_by_space", Type("char", signed=True)),
+            Field("int_n_sep_by_space", Type("char", signed=True)),
+            Field("int_p_sign_posn", Type("char", signed=True)),
+            Field("int_n_sign_posn", Type("char", signed=True)),
+        ])
+        install_struct("termios", [
+            Field("c_iflag", Type("long", signed=False)),
+            Field("c_oflag", Type("long", signed=False)),
+            Field("c_cflag", Type("long", signed=False)),
+            Field("c_lflag", Type("long", signed=False)),
+            Field("c_cc", Type("array", element=Type("char", signed=False),
+                               length=Expr("constant", "20"))),
+            Field("c_ispeed", Type("long", signed=False)),
+            Field("c_ospeed", Type("long", signed=False)),
+        ])
         install_struct("siginfo_t", [
             Field("si_signo", Type("int", signed=True)),
             Field("si_errno", Type("int", signed=True)),
@@ -245,6 +300,10 @@ class Checker:
         timespec_type = install_struct("timespec", [
             Field("tv_sec", Type("long", signed=True)),
             Field("tv_nsec", Type("long", signed=True)),
+        ])
+        install_struct("utimbuf", [
+            Field("actime", self.typedefs[0]["time_t"]),
+            Field("modtime", self.typedefs[0]["time_t"]),
         ])
         install_struct("stat", [
             Field("st_dev", self.typedefs[0]["dev_t"]),
@@ -368,9 +427,12 @@ class Checker:
             Field("pw_passwd", pointer_to(Type("char"))),
             Field("pw_uid", self.typedefs[0]["uid_t"]),
             Field("pw_gid", self.typedefs[0]["gid_t"]),
+            Field("pw_change", self.typedefs[0]["time_t"]),
+            Field("pw_class", pointer_to(Type("char"))),
             Field("pw_gecos", pointer_to(Type("char"))),
             Field("pw_dir", pointer_to(Type("char"))),
             Field("pw_shell", pointer_to(Type("char"))),
+            Field("pw_expire", self.typedefs[0]["time_t"]),
         ])
         install_struct("group", [
             Field("gr_name", pointer_to(Type("char"))),
@@ -382,6 +444,15 @@ class Checker:
             Field("l_onoff", Type("int", signed=True)),
             Field("l_linger", Type("int", signed=True)),
         ])
+        install_struct("sockaddr_storage", [
+            Field("ss_len", Type("char", signed=False)),
+            Field("ss_family", self.typedefs[0]["sa_family_t"]),
+            Field("__ss_pad1", Type("array", element=Type("char"),
+                                    length=Expr("constant", "6"))),
+            Field("__ss_align", Type("long", signed=True)),
+            Field("__ss_pad2", Type("array", element=Type("char"),
+                                    length=Expr("constant", "112"))),
+        ])
         install_struct("sockaddr_un", [
             Field("sun_len", Type("char", signed=False)),
             Field("sun_family", self.typedefs[0]["sa_family_t"]),
@@ -392,6 +463,8 @@ class Checker:
             Field("s6_addr", Type("array", element=Type("char", signed=False),
                                   length=Expr("constant", "16"))),
         ])
+        self.scopes[0]["in6addr_any"] = Symbol("in6addr_any", in6_addr_type, "variable")
+        self.scopes[0]["in6addr_loopback"] = Symbol("in6addr_loopback", in6_addr_type, "variable")
         install_struct("sockaddr_in6", [
             Field("sin6_len", Type("char", signed=False)),
             Field("sin6_family", self.typedefs[0]["sa_family_t"]),
@@ -399,6 +472,79 @@ class Checker:
             Field("sin6_flowinfo", Type("int", signed=False)),
             Field("sin6_addr", in6_addr_type),
             Field("sin6_scope_id", Type("int", signed=False)),
+        ])
+        install_struct("ifaddrs", [
+            Field("ifa_next", pointer_to(Type("struct", name="ifaddrs"))),
+            Field("ifa_name", pointer_to(Type("char"))),
+            Field("ifa_flags", Type("int", signed=False)),
+            Field("ifa_addr", pointer_to(self.tags[0]["sockaddr"])),
+            Field("ifa_netmask", pointer_to(self.tags[0]["sockaddr"])),
+            Field("ifa_dstaddr", pointer_to(self.tags[0]["sockaddr"])),
+            Field("ifa_data", pointer_to(Type("void"))),
+        ])
+        install_struct("ifmaddrs", [
+            Field("ifma_next", pointer_to(Type("struct", name="ifmaddrs"))),
+            Field("ifma_name", pointer_to(self.tags[0]["sockaddr"])),
+            Field("ifma_addr", pointer_to(self.tags[0]["sockaddr"])),
+            Field("ifma_lladdr", pointer_to(self.tags[0]["sockaddr"])),
+        ])
+        install_struct("ipc_perm", [
+            Field("uid", self.typedefs[0]["uid_t"]),
+            Field("gid", self.typedefs[0]["gid_t"]),
+            Field("cuid", self.typedefs[0]["uid_t"]),
+            Field("cgid", self.typedefs[0]["gid_t"]),
+            Field("mode", self.typedefs[0]["mode_t"]),
+            Field("_seq", Type("short", signed=False)),
+            Field("_key", self.typedefs[0]["key_t"]),
+        ])
+        install_struct("semid_ds", [
+            Field("sem_perm", self.tags[0]["ipc_perm"]),
+            Field("sem_base", Type("int", signed=True)),
+            Field("sem_nsems", Type("short", signed=False)),
+            Field("sem_otime", self.typedefs[0]["time_t"]),
+            Field("sem_pad1", Type("int", signed=True)),
+            Field("sem_ctime", self.typedefs[0]["time_t"]),
+            Field("sem_pad2", Type("int", signed=True)),
+            Field("sem_pad3", Type("array", element=Type("int", signed=True), length=Expr("constant", "4"))),
+        ])
+        install_struct("sembuf", [
+            Field("sem_num", Type("short", signed=False)),
+            Field("sem_op", Type("short", signed=True)),
+            Field("sem_flg", Type("short", signed=True)),
+        ])
+        install_struct("semun", [
+            Field("val", Type("int", signed=True)),
+            Field("buf", pointer_to(self.tags[0]["semid_ds"])),
+            Field("array", pointer_to(Type("short", signed=False))),
+        ], kind="union")
+        install_struct("shmid_ds", [
+            Field("shm_perm", self.tags[0]["ipc_perm"]),
+            Field("shm_segsz", self.typedefs[0]["size_t"]),
+            Field("shm_lpid", self.typedefs[0]["pid_t"]),
+            Field("shm_cpid", self.typedefs[0]["pid_t"]),
+            Field("shm_nattch", Type("short", signed=False)),
+            Field("shm_atime", self.typedefs[0]["time_t"]),
+            Field("shm_dtime", self.typedefs[0]["time_t"]),
+            Field("shm_ctime", self.typedefs[0]["time_t"]),
+            Field("shm_internal", pointer_to(Type("void"))),
+        ])
+        install_struct("rusage", [
+            Field("ru_utime", self.typedefs[0]["timeval"]),
+            Field("ru_stime", self.typedefs[0]["timeval"]),
+            Field("ru_maxrss", Type("long", signed=True)),
+            Field("ru_ixrss", Type("long", signed=True)),
+            Field("ru_idrss", Type("long", signed=True)),
+            Field("ru_isrss", Type("long", signed=True)),
+            Field("ru_minflt", Type("long", signed=True)),
+            Field("ru_majflt", Type("long", signed=True)),
+            Field("ru_nswap", Type("long", signed=True)),
+            Field("ru_inblock", Type("long", signed=True)),
+            Field("ru_oublock", Type("long", signed=True)),
+            Field("ru_msgsnd", Type("long", signed=True)),
+            Field("ru_msgrcv", Type("long", signed=True)),
+            Field("ru_nsignals", Type("long", signed=True)),
+            Field("ru_nvcsw", Type("long", signed=True)),
+            Field("ru_nivcsw", Type("long", signed=True)),
         ])
         install_struct("fd_set", [
             Field("fds_bits", Type("array", element=Type("int", signed=True),
@@ -437,8 +583,8 @@ class Checker:
             Field("ai_socktype", Type("int", signed=True)),
             Field("ai_protocol", Type("int", signed=True)),
             Field("ai_addrlen", self.typedefs[0]["socklen_t"]),
-            Field("ai_addr", pointer_to(sockaddr_type)),
             Field("ai_canonname", pointer_to(Type("char"))),
+            Field("ai_addr", pointer_to(sockaddr_type)),
             Field("ai_next", pointer_to(addrinfo_type)),
         ]
         void = Type("void")
@@ -448,6 +594,8 @@ class Checker:
         long_type = Type("long", signed=True)
         ulong_type = Type("long", signed=False)
         double_type = Type("double")
+        for name in ("HUGE_VAL", "HUGE_VALF", "HUGE_VALL", "INFINITY", "NAN"):
+            self.scopes[0][name] = Symbol(name, double_type, "variable")
         # name: (return type, parameter types, variadic)
         signatures: dict[str, tuple[Type, list[Type] | None, bool]] = {
             "printf": (int_type, [char_ptr], True), "fprintf": (int_type, [void_ptr, char_ptr], True),
@@ -464,16 +612,51 @@ class Checker:
             "malloc": (void_ptr, [ulong_type], False), "calloc": (void_ptr, [ulong_type, ulong_type], False),
             "realloc": (void_ptr, [void_ptr, ulong_type], False), "free": (void, [void_ptr], False),
             "abort": (void, [], False), "exit": (void, [int_type], False), "_Exit": (void, [int_type], False),
+            "atexit": (int_type, [pointer_to(function_type(void, [], False))], False),
+            "_exit": (void, [int_type], False),
+            "alarm": (Type("int", signed=False), [Type("int", signed=False)], False),
+            "ualarm": (Type("int", signed=False), [Type("int", signed=False), Type("int", signed=False)], False),
+            "mkdtemp": (char_ptr, [char_ptr], False),
+            "mktemp": (char_ptr, [char_ptr], False),
+            "mkstemp": (int_type, [char_ptr], False),
             "atoi": (int_type, [char_ptr], False), "atol": (long_type, [char_ptr], False),
             "atoll": (Type("long_long", signed=True), [char_ptr], False),
             "strtol": (long_type, [char_ptr, pointer_to(pointer_to(Type("char"))), int_type], False),
+            "strtoll": (Type("long_long", signed=True), [char_ptr, pointer_to(pointer_to(Type("char"))), int_type], False),
+            "strtoull": (Type("long_long", signed=False), [char_ptr, pointer_to(pointer_to(Type("char"))), int_type], False),
+            "strtoimax": (Type("long_long", signed=True), [char_ptr, pointer_to(pointer_to(Type("char"))), int_type], False),
+            "strtoumax": (Type("long_long", signed=False), [char_ptr, pointer_to(pointer_to(Type("char"))), int_type], False),
             "strtoul": (ulong_type, [char_ptr, pointer_to(pointer_to(Type("char"))), int_type], False),
             "strtod": (double_type, [char_ptr, pointer_to(pointer_to(Type("char")))], False),
+            "strtof": (Type("float"), [char_ptr, pointer_to(pointer_to(Type("char")))], False),
+            "strtold": (Type("long_double"), [char_ptr, pointer_to(pointer_to(Type("char")))], False),
             "atof": (double_type, [char_ptr], False),
             "frexp": (double_type, [double_type, pointer_to(int_type)], False),
             "modf": (double_type, [double_type, pointer_to(double_type)], False),
-            "getenv": (char_ptr, [char_ptr], False), "system": (int_type, [char_ptr], False),
+            "getenv": (char_ptr, [char_ptr], False),
+            "setlocale": (char_ptr, [int_type, char_ptr], False),
+            "newlocale": (self.typedefs[0]["locale_t"], [int_type, char_ptr, self.typedefs[0]["locale_t"]], False),
+            "freelocale": (void, [self.typedefs[0]["locale_t"]], False),
+            "duplocale": (self.typedefs[0]["locale_t"], [self.typedefs[0]["locale_t"]], False),
+            "uselocale": (self.typedefs[0]["locale_t"], [self.typedefs[0]["locale_t"]], False),
+            "localeconv_l": (pointer_to(self.tags[0]["lconv"]), [self.typedefs[0]["locale_t"]], False),
+            "localeconv": (pointer_to(self.tags[0]["lconv"]), [], False),
+            "nl_langinfo": (char_ptr, [int_type], False),
+            "nl_langinfo_l": (char_ptr, [int_type, self.typedefs[0]["locale_t"]], False),
+            "mbstowcs_l": (ulong_type, [pointer_to(self.typedefs[0]["wchar_t"]), char_ptr, ulong_type, self.typedefs[0]["locale_t"]], False),
+            "mbstowcs": (ulong_type, [pointer_to(self.typedefs[0]["wchar_t"]), char_ptr, ulong_type], False),
+            "mbtowc": (int_type, [pointer_to(self.typedefs[0]["wchar_t"]), char_ptr, ulong_type], False),
+            "wcstombs": (ulong_type, [char_ptr, pointer_to(self.typedefs[0]["wchar_t"]), ulong_type], False),
+            "wctomb": (int_type, [char_ptr, self.typedefs[0]["wchar_t"]], False),
+            "wcstombs_l": (ulong_type, [char_ptr, pointer_to(self.typedefs[0]["wchar_t"]), ulong_type, self.typedefs[0]["locale_t"]], False),
+            "setenv": (int_type, [char_ptr, char_ptr, int_type], False),
+            "unsetenv": (int_type, [char_ptr], False),
+            "putenv": (int_type, [char_ptr], False),
+            "clearenv": (int_type, [], False), "system": (int_type, [char_ptr], False),
             "strerror": (char_ptr, [int_type], False),
+            "strsignal": (char_ptr, [int_type], False),
+            "strerror_r": (int_type, [int_type, char_ptr, ulong_type], False),
+            "strsignal_r": (int_type, [int_type, char_ptr, ulong_type], False),
             "strlen": (ulong_type, [char_ptr], False), "strcmp": (int_type, [char_ptr, char_ptr], False),
             "strncmp": (int_type, [char_ptr, char_ptr, ulong_type], False),
             "strcpy": (char_ptr, [char_ptr, char_ptr], False), "strncpy": (char_ptr, [char_ptr, char_ptr, ulong_type], False),
@@ -485,12 +668,17 @@ class Checker:
             "memmove": (void_ptr, [void_ptr, void_ptr, ulong_type], False),
             "memset": (void_ptr, [void_ptr, int_type, ulong_type], False),
             "memcmp": (int_type, [void_ptr, void_ptr, ulong_type], False),
-            "fopen": (void_ptr, [char_ptr, char_ptr], False), "fclose": (int_type, [void_ptr], False),
+            "fopen": (void_ptr, [char_ptr, char_ptr], False),
+            "tmpfile": (void_ptr, [], False),
+            "popen": (void_ptr, [char_ptr, char_ptr], False),
+            "pclose": (int_type, [void_ptr], False), "fclose": (int_type, [void_ptr], False),
             "freopen": (void_ptr, [char_ptr, char_ptr, void_ptr], False),
             "getc": (int_type, [void_ptr], False),
+            "putc": (int_type, [int_type, void_ptr], False),
             "fileno": (int_type, [void_ptr], False), "fdopen": (void_ptr, [int_type, char_ptr], False),
             "open": (int_type, [char_ptr, int_type], True), "close": (int_type, [int_type], False),
             "dup": (int_type, [int_type], False), "dup2": (int_type, [int_type, int_type], False),
+            "pipe": (int_type, [pointer_to(int_type)], False),
             "read": (long_type, [int_type, void_ptr, ulong_type], False),
             "write": (long_type, [int_type, void_ptr, ulong_type], False),
             "access": (int_type, [char_ptr, int_type], False),
@@ -501,10 +689,14 @@ class Checker:
             "pwrite64": (long_type, [int_type, void_ptr, ulong_type, long_type], False),
             "fchmod": (int_type, [int_type, self.typedefs[0]["mode_t"]], False),
             "chmod": (int_type, [char_ptr, self.typedefs[0]["mode_t"]], False),
+            "utime": (int_type, [char_ptr, pointer_to(self.tags[0]["utimbuf"])], False),
             "chown": (int_type, [char_ptr, self.typedefs[0]["uid_t"], self.typedefs[0]["gid_t"]], False),
             "lchown": (int_type, [char_ptr, self.typedefs[0]["uid_t"], self.typedefs[0]["gid_t"]], False),
             "posix_fallocate": (int_type, [int_type, long_type, long_type], False),
             "rmdir": (int_type, [char_ptr], False),
+            "symlink": (int_type, [char_ptr, char_ptr], False),
+            "link": (int_type, [char_ptr, char_ptr], False),
+            "truncate": (int_type, [char_ptr, long_type], False),
             "fchown": (int_type, [int_type, self.typedefs[0]["uid_t"], self.typedefs[0]["gid_t"]], False),
             "geteuid": (self.typedefs[0]["uid_t"], [], False),
             "umask": (self.typedefs[0]["mode_t"], [self.typedefs[0]["mode_t"]], False),
@@ -515,7 +707,13 @@ class Checker:
             "getppid": (self.typedefs[0]["pid_t"], [], False),
             "getuid": (self.typedefs[0]["uid_t"], [], False),
             "getpwnam": (pointer_to(self.tags[0]["passwd"]), [char_ptr], False),
+            "getpwuid": (pointer_to(self.tags[0]["passwd"]), [self.typedefs[0]["uid_t"]], False),
+            "getpwuid_r": (int_type, [self.typedefs[0]["uid_t"], pointer_to(self.tags[0]["passwd"]), char_ptr, ulong_type, pointer_to(pointer_to(self.tags[0]["passwd"]))], False),
+            "getpwnam_r": (int_type, [char_ptr, pointer_to(self.tags[0]["passwd"]), char_ptr, ulong_type, pointer_to(pointer_to(self.tags[0]["passwd"]))], False),
             "getgrnam": (pointer_to(self.tags[0]["group"]), [char_ptr], False),
+            "getgrgid": (pointer_to(self.tags[0]["group"]), [self.typedefs[0]["gid_t"]], False),
+            "getgrgid_r": (int_type, [self.typedefs[0]["gid_t"], pointer_to(self.tags[0]["group"]), char_ptr, ulong_type, pointer_to(pointer_to(self.tags[0]["group"]))], False),
+            "getgrnam_r": (int_type, [char_ptr, pointer_to(self.tags[0]["group"]), char_ptr, ulong_type, pointer_to(pointer_to(self.tags[0]["group"]))], False),
             "getgid": (self.typedefs[0]["gid_t"], [], False),
             "getegid": (self.typedefs[0]["gid_t"], [], False),
             "setgid": (int_type, [self.typedefs[0]["gid_t"]], False),
@@ -526,6 +724,8 @@ class Checker:
             "setgroups": (int_type, [int_type, pointer_to(self.typedefs[0]["gid_t"])], False),
             "initgroups": (int_type, [char_ptr, self.typedefs[0]["gid_t"]], False),
             "mmap": (void_ptr, [void_ptr, ulong_type, int_type, int_type, int_type, long_type], False),
+            "shm_open": (int_type, [char_ptr, int_type], True),
+            "shm_unlink": (int_type, [char_ptr], False),
             "munmap": (int_type, [void_ptr, ulong_type], False),
             "readlink": (long_type, [char_ptr, char_ptr, ulong_type], False),
             "realpath": (char_ptr, [char_ptr, char_ptr], False),
@@ -543,24 +743,139 @@ class Checker:
             "remove": (int_type, [char_ptr], False), "rename": (int_type, [char_ptr, char_ptr], False),
             "fseek": (int_type, [void_ptr, long_type, int_type], False),
             "ftell": (long_type, [void_ptr], False), "rewind": (void, [void_ptr], False),
-            "fflush": (int_type, [void_ptr], False), "feof": (int_type, [void_ptr], False),
+            "fseeko": (int_type, [void_ptr, self.typedefs[0]["off_t"], int_type], False),
+            "ftello": (self.typedefs[0]["off_t"], [void_ptr], False),
+            "iswalnum_l": (int_type, [self.typedefs[0]["wint_t"], self.typedefs[0]["locale_t"]], False),
+            "iswalnum": (int_type, [self.typedefs[0]["wint_t"]], False),
+            "iswalpha": (int_type, [self.typedefs[0]["wint_t"]], False),
+            "iswcntrl": (int_type, [self.typedefs[0]["wint_t"]], False),
+            "iswctype": (int_type, [self.typedefs[0]["wint_t"], self.typedefs[0]["wctype_t"]], False),
+            "iswdigit": (int_type, [self.typedefs[0]["wint_t"]], False),
+            "iswgraph": (int_type, [self.typedefs[0]["wint_t"]], False),
+            "iswlower": (int_type, [self.typedefs[0]["wint_t"]], False),
+            "iswprint": (int_type, [self.typedefs[0]["wint_t"]], False),
+            "iswpunct": (int_type, [self.typedefs[0]["wint_t"]], False),
+            "iswspace": (int_type, [self.typedefs[0]["wint_t"]], False),
+            "iswupper": (int_type, [self.typedefs[0]["wint_t"]], False),
+            "iswxdigit": (int_type, [self.typedefs[0]["wint_t"]], False),
+            "towlower": (self.typedefs[0]["wint_t"], [self.typedefs[0]["wint_t"]], False),
+            "towupper": (self.typedefs[0]["wint_t"], [self.typedefs[0]["wint_t"]], False),
+            "wctype": (self.typedefs[0]["wctype_t"], [char_ptr], False),
+            "iswalpha_l": (int_type, [self.typedefs[0]["wint_t"], self.typedefs[0]["locale_t"]], False),
+            "iswcntrl_l": (int_type, [self.typedefs[0]["wint_t"], self.typedefs[0]["locale_t"]], False),
+            "iswctype_l": (int_type, [self.typedefs[0]["wint_t"], self.typedefs[0]["wctype_t"], self.typedefs[0]["locale_t"]], False),
+            "iswdigit_l": (int_type, [self.typedefs[0]["wint_t"], self.typedefs[0]["locale_t"]], False),
+            "iswgraph_l": (int_type, [self.typedefs[0]["wint_t"], self.typedefs[0]["locale_t"]], False),
+            "iswlower_l": (int_type, [self.typedefs[0]["wint_t"], self.typedefs[0]["locale_t"]], False),
+            "iswprint_l": (int_type, [self.typedefs[0]["wint_t"], self.typedefs[0]["locale_t"]], False),
+            "iswpunct_l": (int_type, [self.typedefs[0]["wint_t"], self.typedefs[0]["locale_t"]], False),
+            "iswspace_l": (int_type, [self.typedefs[0]["wint_t"], self.typedefs[0]["locale_t"]], False),
+            "iswupper_l": (int_type, [self.typedefs[0]["wint_t"], self.typedefs[0]["locale_t"]], False),
+            "iswxdigit_l": (int_type, [self.typedefs[0]["wint_t"], self.typedefs[0]["locale_t"]], False),
+            "towlower_l": (self.typedefs[0]["wint_t"], [self.typedefs[0]["wint_t"], self.typedefs[0]["locale_t"]], False),
+            "towupper_l": (self.typedefs[0]["wint_t"], [self.typedefs[0]["wint_t"], self.typedefs[0]["locale_t"]], False),
+            "wctype_l": (self.typedefs[0]["wctype_t"], [char_ptr, self.typedefs[0]["locale_t"]], False),
+            "fflush": (int_type, [void_ptr], False),
+            "setvbuf": (int_type, [void_ptr, char_ptr, int_type, ulong_type], False),
+            "setbuf": (void, [void_ptr, char_ptr], False), "feof": (int_type, [void_ptr], False),
             "ferror": (int_type, [void_ptr], False), "clearerr": (void, [void_ptr], False),
             "sqrt": (double_type, [double_type], False), "fabs": (double_type, [double_type], False),
+            "sqrtf": (Type("float"), [Type("float")], False),
+            "sqrtl": (Type("long_double"), [Type("long_double")], False),
+            "fabsf": (Type("float"), [Type("float")], False),
+            "fabsl": (Type("long_double"), [Type("long_double")], False),
+            "ldexp": (double_type, [double_type, int_type], False),
+            "scalbn": (double_type, [double_type, int_type], False),
+            "scalbln": (double_type, [double_type, long_type], False),
+            "log2": (double_type, [double_type], False),
+            "log1p": (double_type, [double_type], False),
+            "expm1": (double_type, [double_type], False),
+            "hypot": (double_type, [double_type, double_type], False),
+            "hypotf": (Type("float"), [Type("float"), Type("float")], False),
+            "hypotl": (Type("long_double"), [Type("long_double"), Type("long_double")], False),
+            "copysign": (double_type, [double_type, double_type], False),
+            "copysignf": (Type("float"), [Type("float"), Type("float")], False),
+            "copysignl": (Type("long_double"), [Type("long_double"), Type("long_double")], False),
+            "fdim": (double_type, [double_type, double_type], False),
+            "fmod": (double_type, [double_type, double_type], False),
+            "fmodf": (Type("float"), [Type("float"), Type("float")], False),
+            "fmodl": (Type("long_double"), [Type("long_double"), Type("long_double")], False),
+            "remainder": (double_type, [double_type, double_type], False),
+            "remainderf": (Type("float"), [Type("float"), Type("float")], False),
+            "remainderl": (Type("long_double"), [Type("long_double"), Type("long_double")], False),
+            "fma": (double_type, [double_type, double_type, double_type], False),
+            "fmaf": (Type("float"), [Type("float"), Type("float"), Type("float")], False),
+            "fmal": (Type("long_double"), [Type("long_double"), Type("long_double"), Type("long_double")], False),
+            "fdimf": (Type("float"), [Type("float"), Type("float")], False),
+            "fdiml": (Type("long_double"), [Type("long_double"), Type("long_double")], False),
+            "fmax": (double_type, [double_type, double_type], False),
+            "fmaxf": (Type("float"), [Type("float"), Type("float")], False),
+            "fmaxl": (Type("long_double"), [Type("long_double"), Type("long_double")], False),
+            "fmin": (double_type, [double_type, double_type], False),
+            "fminf": (Type("float"), [Type("float"), Type("float")], False),
+            "fminl": (Type("long_double"), [Type("long_double"), Type("long_double")], False),
+            "nearbyint": (double_type, [double_type], False),
+            "rint": (double_type, [double_type], False),
+            "lrint": (long_type, [double_type], False),
+            "llrint": (Type("long_long", signed=True), [double_type], False),
             "pow": (double_type, [double_type, double_type], False),
+            "powf": (Type("float"), [Type("float"), Type("float")], False),
+            "powl": (Type("long_double"), [Type("long_double"), Type("long_double")], False),
+            "isnan": (int_type, [double_type], False),
+            "isinf": (int_type, [double_type], False),
+            "isfinite": (int_type, [double_type], False),
+            "isnormal": (int_type, [double_type], False),
+            "fpclassify": (int_type, [double_type], False),
             "sin": (double_type, [double_type], False), "cos": (double_type, [double_type], False),
+            "sinf": (Type("float"), [Type("float")], False), "sinl": (Type("long_double"), [Type("long_double")], False),
+            "cosf": (Type("float"), [Type("float")], False), "cosl": (Type("long_double"), [Type("long_double")], False),
             "asin": (double_type, [double_type], False),
-            "acos": (double_type, [double_type], False), "atan": (double_type, [double_type], False),
+            "asinf": (Type("float"), [Type("float")], False), "asinl": (Type("long_double"), [Type("long_double")], False),
+            "atan": (double_type, [double_type], False),
+            "acos": (double_type, [double_type], False),
+            "atan2": (double_type, [double_type, double_type], False),
+            "atan2f": (Type("float"), [Type("float"), Type("float")], False),
+            "atan2l": (Type("long_double"), [Type("long_double"), Type("long_double")], False),
+            "acosf": (Type("float"), [Type("float")], False), "acosl": (Type("long_double"), [Type("long_double")], False),
+            "atanf": (Type("float"), [Type("float")], False), "atanl": (Type("long_double"), [Type("long_double")], False),
             "sinh": (double_type, [double_type], False), "cosh": (double_type, [double_type], False),
+            "asinh": (double_type, [double_type], False),
+            "acosh": (double_type, [double_type], False),
+            "atanh": (double_type, [double_type], False),
+            "asinhf": (Type("float"), [Type("float")], False), "asinhl": (Type("long_double"), [Type("long_double")], False),
+            "acoshf": (Type("float"), [Type("float")], False), "acoshl": (Type("long_double"), [Type("long_double")], False),
+            "atanhf": (Type("float"), [Type("float")], False), "atanhl": (Type("long_double"), [Type("long_double")], False),
+            "sinhf": (Type("float"), [Type("float")], False), "sinhl": (Type("long_double"), [Type("long_double")], False),
+            "coshf": (Type("float"), [Type("float")], False), "coshl": (Type("long_double"), [Type("long_double")], False),
             "tanh": (double_type, [double_type], False), "fabs": (double_type, [double_type], False),
+            "tanhf": (Type("float"), [Type("float")], False), "tanhl": (Type("long_double"), [Type("long_double")], False),
             "sqrt": (double_type, [double_type], False), "round": (double_type, [double_type], False),
+            "cbrt": (double_type, [double_type], False),
+            "cbrtf": (Type("float"), [Type("float")], False), "cbrtl": (Type("long_double"), [Type("long_double")], False),
+            "roundf": (Type("float"), [Type("float")], False), "roundl": (Type("long_double"), [Type("long_double")], False),
             "tan": (double_type, [double_type], False), "exp": (double_type, [double_type], False),
             "log": (double_type, [double_type], False), "log10": (double_type, [double_type], False),
+            "erf": (double_type, [double_type], False), "erff": (Type("float"), [Type("float")], False),
+            "erfl": (Type("long_double"), [Type("long_double")], False),
+            "erfc": (double_type, [double_type], False), "erfcf": (Type("float"), [Type("float")], False),
+            "erfcl": (Type("long_double"), [Type("long_double")], False),
+            "lgamma": (double_type, [double_type], False), "lgammaf": (Type("float"), [Type("float")], False),
+            "lgammal": (Type("long_double"), [Type("long_double")], False),
+            "tgamma": (double_type, [double_type], False), "tgammaf": (Type("float"), [Type("float")], False),
+            "tgammal": (Type("long_double"), [Type("long_double")], False),
             "floor": (double_type, [double_type], False), "ceil": (double_type, [double_type], False),
+            "floorf": (Type("float"), [Type("float")], False), "floorl": (Type("long_double"), [Type("long_double")], False),
+            "ceilf": (Type("float"), [Type("float")], False), "ceill": (Type("long_double"), [Type("long_double")], False),
             "time": (long_type, [pointer_to(long_type)], False),
+            "ctime": (char_ptr, [pointer_to(long_type)], False),
+            "asctime": (char_ptr, [pointer_to(self.typedefs[0]["tm"])], False),
             "mktime": (long_type, [pointer_to(self.typedefs[0]["tm"])], False),
+            "tzset": (void, [], False),
             "localtime_r": (pointer_to(self.typedefs[0]["tm"]), [pointer_to(long_type), pointer_to(self.typedefs[0]["tm"])], False),
             "gmtime_r": (pointer_to(self.typedefs[0]["tm"]), [pointer_to(long_type), pointer_to(self.typedefs[0]["tm"])], False),
             "clock_gettime": (int_type, [int_type, pointer_to(self.tags[0]["timespec"])], False),
+            "clock_getres": (int_type, [int_type, pointer_to(self.tags[0]["timespec"])], False),
+            "clock_gettime_nsec_np": (ulong_type, [int_type], False),
             "localtime": (pointer_to(self.typedefs[0]["tm"]), [pointer_to(long_type)], False),
             "gmtime": (pointer_to(self.typedefs[0]["tm"]), [pointer_to(long_type)], False),
             "setjmp": (int_type, [void_ptr], False), "_setjmp": (int_type, [void_ptr], False),
@@ -588,6 +903,11 @@ class Checker:
             "fork": (self.typedefs[0]["pid_t"], [], False),
             "execve": (int_type, [char_ptr, pointer_to(pointer_to(Type("char"))), pointer_to(pointer_to(Type("char")))], False),
             "execv": (int_type, [char_ptr, pointer_to(pointer_to(Type("char")))], False),
+            "execl": (int_type, [char_ptr, char_ptr], True),
+            "execle": (int_type, [char_ptr, char_ptr], True),
+            "execlp": (int_type, [char_ptr, char_ptr], True),
+            "execvp": (int_type, [char_ptr, pointer_to(pointer_to(Type("char")))], False),
+            "vfork": (self.typedefs[0]["pid_t"], [], False),
             "setpgid": (int_type, [self.typedefs[0]["pid_t"], self.typedefs[0]["pid_t"]], False),
             "setsid": (self.typedefs[0]["pid_t"], [], False),
             "getpgid": (self.typedefs[0]["pid_t"], [self.typedefs[0]["pid_t"]], False),
@@ -606,6 +926,22 @@ class Checker:
             "isxdigit": (int_type, [int_type], False), "isprint": (int_type, [int_type], False),
             "iscntrl": (int_type, [int_type], False), "ispunct": (int_type, [int_type], False),
             "isgraph": (int_type, [int_type], False),
+            "isascii": (int_type, [int_type], False),
+            "isblank": (int_type, [int_type], False),
+            "isalnum_l": (int_type, [int_type, self.typedefs[0]["locale_t"]], False),
+            "isalpha_l": (int_type, [int_type, self.typedefs[0]["locale_t"]], False),
+            "isblank_l": (int_type, [int_type, self.typedefs[0]["locale_t"]], False),
+            "iscntrl_l": (int_type, [int_type, self.typedefs[0]["locale_t"]], False),
+            "isdigit_l": (int_type, [int_type, self.typedefs[0]["locale_t"]], False),
+            "isgraph_l": (int_type, [int_type, self.typedefs[0]["locale_t"]], False),
+            "islower_l": (int_type, [int_type, self.typedefs[0]["locale_t"]], False),
+            "isprint_l": (int_type, [int_type, self.typedefs[0]["locale_t"]], False),
+            "ispunct_l": (int_type, [int_type, self.typedefs[0]["locale_t"]], False),
+            "isspace_l": (int_type, [int_type, self.typedefs[0]["locale_t"]], False),
+            "isupper_l": (int_type, [int_type, self.typedefs[0]["locale_t"]], False),
+            "isxdigit_l": (int_type, [int_type, self.typedefs[0]["locale_t"]], False),
+            "tolower_l": (int_type, [int_type, self.typedefs[0]["locale_t"]], False),
+            "toupper_l": (int_type, [int_type, self.typedefs[0]["locale_t"]], False),
             "pthread_create": (int_type, [pointer_to(self.typedefs[0]["pthread_t"]),
                                            pointer_to(self.typedefs[0]["pthread_attr_t"]),
                                            pointer_to(function_type(void_ptr, [void_ptr], False)), void_ptr], False),
@@ -619,7 +955,34 @@ class Checker:
             "pthread_mutexattr_init": (int_type, [pointer_to(self.typedefs[0]["pthread_mutexattr_t"])], False),
             "pthread_mutexattr_settype": (int_type, [pointer_to(self.typedefs[0]["pthread_mutexattr_t"]), int_type], False),
             "pthread_mutexattr_destroy": (int_type, [pointer_to(self.typedefs[0]["pthread_mutexattr_t"])], False),
+            "pthread_cond_init": (int_type, [pointer_to(self.typedefs[0]["pthread_cond_t"]), pointer_to(self.typedefs[0]["pthread_condattr_t"])], False),
+            "pthread_cond_destroy": (int_type, [pointer_to(self.typedefs[0]["pthread_cond_t"])], False),
+            "pthread_cond_wait": (int_type, [pointer_to(self.typedefs[0]["pthread_cond_t"]), pointer_to(self.typedefs[0]["pthread_mutex_t"])], False),
+            "pthread_cond_timedwait": (int_type, [pointer_to(self.typedefs[0]["pthread_cond_t"]), pointer_to(self.typedefs[0]["pthread_mutex_t"]), pointer_to(self.tags[0]["timespec"])], False),
+            "pthread_cond_signal": (int_type, [pointer_to(self.typedefs[0]["pthread_cond_t"])], False),
+            "pthread_cond_broadcast": (int_type, [pointer_to(self.typedefs[0]["pthread_cond_t"])], False),
+            "pthread_condattr_init": (int_type, [pointer_to(self.typedefs[0]["pthread_condattr_t"])], False),
+            "pthread_condattr_destroy": (int_type, [pointer_to(self.typedefs[0]["pthread_condattr_t"])], False),
+            "pthread_condattr_setclock": (int_type, [pointer_to(self.typedefs[0]["pthread_condattr_t"]), int_type], False),
+            "pthread_condattr_getclock": (int_type, [pointer_to(self.typedefs[0]["pthread_condattr_t"]), pointer_to(int_type)], False),
+            "pthread_rwlock_init": (int_type, [pointer_to(self.typedefs[0]["pthread_rwlock_t"]), pointer_to(self.typedefs[0]["pthread_rwlockattr_t"])], False),
+            "pthread_rwlock_destroy": (int_type, [pointer_to(self.typedefs[0]["pthread_rwlock_t"])], False),
+            "pthread_rwlock_rdlock": (int_type, [pointer_to(self.typedefs[0]["pthread_rwlock_t"])], False),
+            "pthread_rwlock_wrlock": (int_type, [pointer_to(self.typedefs[0]["pthread_rwlock_t"])], False),
+            "pthread_rwlock_unlock": (int_type, [pointer_to(self.typedefs[0]["pthread_rwlock_t"])], False),
+            "pthread_rwlock_tryrdlock": (int_type, [pointer_to(self.typedefs[0]["pthread_rwlock_t"])], False),
+            "pthread_rwlock_trywrlock": (int_type, [pointer_to(self.typedefs[0]["pthread_rwlock_t"])], False),
+            "pthread_rwlockattr_init": (int_type, [pointer_to(self.typedefs[0]["pthread_rwlockattr_t"])], False),
+            "pthread_rwlockattr_destroy": (int_type, [pointer_to(self.typedefs[0]["pthread_rwlockattr_t"])], False),
+            "pthread_key_create": (int_type, [pointer_to(self.typedefs[0]["pthread_key_t"]), void_ptr], False),
+            "pthread_key_delete": (int_type, [self.typedefs[0]["pthread_key_t"]], False),
+            "pthread_setspecific": (int_type, [self.typedefs[0]["pthread_key_t"], void_ptr], False),
+            "pthread_getspecific": (void_ptr, [self.typedefs[0]["pthread_key_t"]], False),
+            "pthread_once": (void, [pointer_to(self.typedefs[0]["pthread_once_t"]), void_ptr], False),
+            "pthread_sigmask": (int_type, [int_type, pointer_to(self.typedefs[0]["sigset_t"]), pointer_to(self.typedefs[0]["sigset_t"])], False),
+            "sigwait": (int_type, [pointer_to(self.typedefs[0]["sigset_t"]), pointer_to(int_type)], False),
             "pthread_self": (self.typedefs[0]["pthread_t"], [], False),
+            "pthread_is_threaded_np": (int_type, [], False),
             "pthread_equal": (int_type, [self.typedefs[0]["pthread_t"], self.typedefs[0]["pthread_t"]], False),
         }
         signatures.update({
@@ -627,6 +990,9 @@ class Checker:
             "gethostname": (int_type, [char_ptr, ulong_type], False),
             "sysconf": (long_type, [int_type], False),
             "getpagesize": (int_type, [], False),
+            "getopt": (int_type, [int_type, pointer_to(pointer_to(Type("char"))), char_ptr], False),
+            "getopt_long": (int_type, [int_type, pointer_to(pointer_to(Type("char"))), char_ptr, pointer_to(self.tags[0]["option"]), pointer_to(int_type)], False),
+            "getopt_long_only": (int_type, [int_type, pointer_to(pointer_to(Type("char"))), char_ptr, pointer_to(self.tags[0]["option"]), pointer_to(int_type)], False),
             "getrlimit": (int_type, [int_type, pointer_to(self.tags[0]["rlimit"])], False),
             "setrlimit": (int_type, [int_type, pointer_to(self.tags[0]["rlimit"])], False),
             "nanosleep": (int_type, [pointer_to(self.tags[0]["timespec"]), pointer_to(self.tags[0]["timespec"])], False),
@@ -634,16 +1000,43 @@ class Checker:
             "sleep": (Type("int", signed=False), [Type("int", signed=False)], False),
             "strcspn": (ulong_type, [char_ptr, char_ptr], False),
             "strspn": (ulong_type, [char_ptr, char_ptr], False),
+            "strtok": (char_ptr, [char_ptr, char_ptr], False),
+            "strtok_r": (char_ptr, [char_ptr, char_ptr, pointer_to(char_ptr)], False),
+            "strchr": (char_ptr, [char_ptr, int_type], False),
+            "strrchr": (char_ptr, [char_ptr, int_type], False),
+            "strstr": (char_ptr, [char_ptr, char_ptr], False),
             "strpbrk": (char_ptr, [char_ptr, char_ptr], False),
             "htonl": (Type("int", signed=False), [Type("int", signed=False)], False),
             "ntohl": (Type("int", signed=False), [Type("int", signed=False)], False),
             "htons": (Type("short", signed=False), [Type("short", signed=False)], False),
             "ntohs": (Type("short", signed=False), [Type("short", signed=False)], False),
             "ioctl": (int_type, [int_type, ulong_type], True),
+            "tcgetattr": (int_type, [int_type, pointer_to(self.tags[0]["termios"])], False),
+            "tcsetattr": (int_type, [int_type, int_type, pointer_to(self.tags[0]["termios"])], False),
+            "cfmakeraw": (void, [pointer_to(self.tags[0]["termios"])], False),
+            "cfsetispeed": (int_type, [pointer_to(self.tags[0]["termios"]), ulong_type], False),
+            "cfsetospeed": (int_type, [pointer_to(self.tags[0]["termios"]), ulong_type], False),
+            "cfsetspeed": (int_type, [pointer_to(self.tags[0]["termios"]), ulong_type], False),
+            "cfgetispeed": (ulong_type, [pointer_to(self.tags[0]["termios"])], False),
+            "cfgetospeed": (ulong_type, [pointer_to(self.tags[0]["termios"])], False),
+            "tcdrain": (int_type, [int_type], False),
+            "tcflush": (int_type, [int_type, int_type], False),
+            "tcflow": (int_type, [int_type, int_type], False),
+            "tcsendbreak": (int_type, [int_type, int_type], False),
             "dlopen": (void_ptr, [char_ptr, int_type], False),
             "dlsym": (void_ptr, [void_ptr, char_ptr], False),
             "dlclose": (int_type, [void_ptr], False),
             "dlerror": (char_ptr, [], False),
+            "backtrace": (int_type, [pointer_to(pointer_to(Type("void"))), int_type], False),
+            "backtrace_symbols": (pointer_to(pointer_to(Type("char"))), [pointer_to(pointer_to(Type("void"))), int_type], False),
+            "backtrace_symbols_fd": (void, [pointer_to(pointer_to(Type("void"))), int_type, int_type], False),
+            "openlog": (void, [char_ptr, int_type, int_type], False),
+            "closelog": (void, [], False),
+            "setlogmask": (int_type, [int_type], False),
+            "syslog": (void, [int_type, char_ptr], True),
+            "_NSGetArgv": (pointer_to(pointer_to(char_ptr)), [], False),
+            "_NSGetEnviron": (pointer_to(pointer_to(char_ptr)), [], False),
+            "_NSGetProgname": (pointer_to(char_ptr), [], False),
             "sysctlbyname": (int_type, [char_ptr, void_ptr, pointer_to(ulong_type), void_ptr, ulong_type], False),
             "OSAtomicCompareAndSwap32Barrier": (int_type, [int_type, int_type, pointer_to(int_type)], False),
             "OSAtomicCompareAndSwap64Barrier": (int_type, [long_type, long_type, pointer_to(long_type)], False),
@@ -651,6 +1044,12 @@ class Checker:
             "OSAtomicAdd64": (long_type, [long_type, pointer_to(long_type)], False),
             "OSMemoryBarrier": (void, [], False),
             "gethostbyname": (pointer_to(self.tags[0]["hostent"]), [char_ptr], False),
+            "getifaddrs": (int_type, [pointer_to(pointer_to(self.tags[0]["ifaddrs"]))], False),
+            "freeifaddrs": (void, [pointer_to(self.tags[0]["ifaddrs"])], False),
+            "getaddrinfo": (int_type, [char_ptr, char_ptr, pointer_to(self.tags[0]["addrinfo"]), pointer_to(pointer_to(self.tags[0]["addrinfo"]))], False),
+            "freeaddrinfo": (void, [pointer_to(self.tags[0]["addrinfo"])], False),
+            "gai_strerror": (char_ptr, [int_type], False),
+            "getnameinfo": (int_type, [pointer_to(self.tags[0]["sockaddr"]), self.typedefs[0]["socklen_t"], char_ptr, self.typedefs[0]["socklen_t"], char_ptr, self.typedefs[0]["socklen_t"], int_type], False),
             "gethostbyaddr": (pointer_to(self.tags[0]["hostent"]), [void_ptr, self.typedefs[0]["socklen_t"], int_type], False),
             "accept": (int_type, [int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
             "bind": (int_type, [int_type, pointer_to(self.tags[0]["sockaddr"]), pointer_to(self.typedefs[0]["socklen_t"])], False),
@@ -678,6 +1077,10 @@ class Checker:
             "socket": (int_type, [int_type, int_type, int_type], False),
             "select": (int_type, [int_type, pointer_to(self.tags[0]["fd_set"]), pointer_to(self.tags[0]["fd_set"]), pointer_to(self.tags[0]["fd_set"]), pointer_to(self.typedefs[0]["timeval"])], False),
             "strftime": (ulong_type, [char_ptr, ulong_type, char_ptr, pointer_to(self.typedefs[0]["tm"])], False),
+            "strftime_l": (ulong_type, [char_ptr, ulong_type, char_ptr, pointer_to(self.typedefs[0]["tm"]), self.typedefs[0]["locale_t"]], False),
+            "strcoll_l": (int_type, [char_ptr, char_ptr, self.typedefs[0]["locale_t"]], False),
+            "strxfrm_l": (ulong_type, [char_ptr, char_ptr, ulong_type, self.typedefs[0]["locale_t"]], False),
+            "strptime_l": (char_ptr, [char_ptr, char_ptr, pointer_to(self.typedefs[0]["tm"]), self.typedefs[0]["locale_t"]], False),
             "unlink": (int_type, [char_ptr], False),
             "opendir": (pointer_to(self.typedefs[0]["DIR"]), [char_ptr], False),
             "fdopendir": (pointer_to(self.typedefs[0]["DIR"]), [int_type], False),
@@ -689,6 +1092,15 @@ class Checker:
             "globfree": (void, [pointer_to(self.typedefs[0]["glob_t"])], False),
             "isatty": (int_type, [int_type], False),
             "socketpair": (int_type, [int_type, int_type, int_type, pointer_to(int_type)], False),
+            "semctl": (int_type, [int_type, int_type, int_type], True),
+            "semget": (int_type, [self.typedefs[0]["key_t"], int_type, int_type], False),
+            "semop": (int_type, [int_type, pointer_to(self.tags[0]["sembuf"]), self.typedefs[0]["size_t"]], False),
+            "shmat": (void_ptr, [int_type, pointer_to(Type("void")), int_type], False),
+            "shmctl": (int_type, [int_type, int_type, pointer_to(self.tags[0]["shmid_ds"])], False),
+            "shmdt": (int_type, [pointer_to(Type("void"))], False),
+            "shmget": (int_type, [self.typedefs[0]["key_t"], self.typedefs[0]["size_t"], int_type], False),
+            "getrusage": (int_type, [int_type, pointer_to(self.tags[0]["rusage"])], False),
+            "getpeereid": (int_type, [int_type, pointer_to(self.typedefs[0]["uid_t"]), pointer_to(self.typedefs[0]["gid_t"])], False),
             "poll": (int_type, [pointer_to(self.tags[0]["pollfd"]), ulong_type, int_type], False),
             "kqueue": (int_type, [], False),
             "kevent": (int_type, [int_type, pointer_to(self.tags[0]["kevent"]), int_type,
@@ -742,6 +1154,8 @@ class Checker:
             self.scopes[0][name] = Symbol(name, int_type, "enum_constant", value)
         for name, value in POSIX_CONSTANTS.items():
             self.scopes[0][name] = Symbol(name, int_type, "enum_constant", value)
+        for name, value in STDINT_CONSTANTS.items():
+            self.scopes[0][name] = Symbol(name, int_type, "enum_constant", value)
 
     # ---- scopes and types ---------------------------------------------
     def lookup(self, name: str) -> Symbol | None:
@@ -765,6 +1179,10 @@ class Checker:
     def resolve_type(self, typ: Type | None) -> Type | None:
         if typ is None:
             return None
+        # Signed and unsigned __int128 are distinct builtin integer types,
+        # not two definitions of one struct tag.
+        if self.is_int128(typ):
+            return typ
         if typ.kind == "typedef":
             key = ("typedef", typ.typedef_name or typ.name or "")
         elif typ.kind in {"struct", "union", "enum"} and typ.name:
@@ -921,6 +1339,8 @@ class Checker:
         seen.add(pair)
         if left.kind != right.kind or set(left.qualifiers) != set(right.qualifiers):
             return False
+        if self.is_int128(left) or self.is_int128(right):
+            return self.is_int128(left) and self.is_int128(right) and left.signed == right.signed
         if left.kind in ARITHMETIC_KINDS:
             if left.kind in {"float", "double", "long_double"}:
                 return True
@@ -956,6 +1376,10 @@ class Checker:
         left = self.resolve_type(left)
         right = self.resolve_type(right)
         if left is None or right is None:
+            return True
+        if self.is_int128(left) or self.is_int128(right):
+            return self.is_int128(left) and self.is_int128(right) and left.signed == right.signed
+        if self.is_integer(left) and self.is_integer(right):
             return True
         if left.kind == right.kind:
             if left.kind in {"void", "bool", "char", "short", "int", "long", "long_long",
@@ -1063,10 +1487,13 @@ class Checker:
 
     def register_enum(self, base: Type, node) -> None:
         current = 0
+        has_negative = False
         for name, expression in base.values or []:
             if expression is not None:
                 self.check_expr(expression)
                 current = self.constant_integer(expression)
+            if current < 0:
+                has_negative = True
             enum_key = (id(self.scopes[-1]), name)
             if enum_key in self._registered_enums:
                 existing = self.lookup(name)
@@ -1076,6 +1503,8 @@ class Checker:
             self._registered_enums.add(enum_key)
             self.declare(Symbol(name, base, "enum_constant", current), node)
             current += 1
+        if has_negative:
+            base.signed = True
 
     def array_initializer_length(self, initializer: Init) -> int | None:
         def string_length(token: str) -> int | None:
@@ -1106,25 +1535,60 @@ class Checker:
                 initializer.children[0].value.kind == "string":
             return string_length(initializer.children[0].value.value)
         if initializer.children:
-            return len(initializer.children)
+            length = 0
+            for child in initializer.children:
+                if child.designators and child.designators[0][0] == "index":
+                    try:
+                        length = max(length, self.constant_integer(child.designators[0][1]) + 1)
+                    except CompileError:
+                        return None
+                else:
+                    length += 1
+            return length
         return None
 
     def check_array_length_expressions(self, typ: Type | None, seen=None) -> None:
+        if typ is None:
+            return
         if seen is None:
             seen = set()
-        typ = self.resolve_type(typ)
-        if typ is None or id(typ) in seen:
+        if typ.kind in {"struct", "union", "enum"} and typ.name:
+            key = (typ.kind, typ.name)
+        elif typ.kind == "typedef" and (typ.typedef_name or typ.name):
+            key = ("typedef", typ.typedef_name or typ.name)
+        else:
+            key = ("id", id(typ))
+        if key in self._array_length_walk:
             return
-        seen.add(id(typ))
-        if typ.kind == "array":
-            if typ.length is not None:
-                self.check_expr(typ.length)
-            self.check_array_length_expressions(typ.element, seen)
-        elif typ.kind == "pointer":
-            self.check_array_length_expressions(typ.element, seen)
-        elif typ.kind in {"struct", "union"}:
-            for field in typ.fields or []:
-                self.check_array_length_expressions(field.type, seen)
+        self._array_length_walk.add(key)
+        try:
+            if id(typ) in seen:
+                return
+            original_id = id(typ)
+            seen.add(original_id)
+            typ = self.resolve_type(typ)
+            if typ is None:
+                return
+            # resolve_type may return the very object passed in when it is
+            # already resolved.  That is not a cycle: continue to the fields or
+            # element instead of mistaking the ID just added for recursion.
+            if id(typ) != original_id:
+                if id(typ) in seen:
+                    return
+                seen.add(id(typ))
+            if typ.kind == "array":
+                if typ.length is not None:
+                    self.check_expr(typ.length)
+                self.check_array_length_expressions(typ.element, seen)
+            elif typ.kind == "pointer":
+                self.check_array_length_expressions(typ.element, seen)
+            elif typ.kind in {"struct", "union"}:
+                for field in typ.fields or []:
+                    if field.declarator is not None and field.declarator.bitfield_width is not None:
+                        self.check_expr(field.declarator.bitfield_width)
+                    self.check_array_length_expressions(field.type, seen)
+        finally:
+            self._array_length_walk.remove(key)
 
     def check_declaration(self, declaration: Declaration, global_scope: bool = False) -> None:
         base = self.resolve_type(declaration.spec.base)
@@ -1202,6 +1666,8 @@ class Checker:
                 param.type = pointer_to(param.type.element, param.type.qualifiers)
             if param.type.kind == "function":
                 param.type = pointer_to(param.type)
+            if function.old_style:
+                param.type = self.default_argument_promote(param.type)
             if param.declarator is not None:
                 param.declarator.resolved_type = param.type
             if function_type.params is not None and param_index < len(function_type.params):
@@ -1341,12 +1807,17 @@ class Checker:
         return typ
 
     @staticmethod
+    def is_int128(typ: Type | None) -> bool:
+        return typ is not None and typ.kind == "struct" and typ.name == "__int128"
+
+    @staticmethod
     def is_scalar(typ: Type | None) -> bool:
-        return typ is not None and (typ.kind in ARITHMETIC_KINDS or typ.kind in {"pointer", "function", "array"})
+        return typ is not None and (typ.kind in ARITHMETIC_KINDS or typ.kind in {"pointer", "function", "array"} or
+                                    Checker.is_int128(typ))
 
     @staticmethod
     def is_integer(typ: Type | None) -> bool:
-        return typ is not None and typ.kind in INTEGER_KINDS
+        return typ is not None and (typ.kind in INTEGER_KINDS or Checker.is_int128(typ))
 
     def is_lvalue(self, expression: Expr) -> bool:
         if expression.kind == "name":
@@ -1357,16 +1828,22 @@ class Checker:
 
     def promote_bitfield(self, field: Field) -> Type | None:
         typ = self.resolve_type(field.type)
-        if typ is None or typ.kind not in {"bool", "int", "enum"}:
+        if typ is None or not self.is_integer(typ) or self.is_int128(typ):
             return typ
         declarator = field.declarator
         if declarator is None or declarator.bitfield_width is None:
             return typ
         width = self.constant_integer(declarator.bitfield_width)
-        if typ.signed is False and width < 32:
+        if width is None or width <= 0:
+            return typ
+        # Integer promotions are based on the values representable by the
+        # bit-field, not just its declared storage type.  In particular, a
+        # 31-bit unsigned long field still promotes to signed int, while a
+        # 32-bit unsigned field needs unsigned int.
+        if width < 32:
             return Type("int", signed=True)
-        if typ.signed is not False and width <= 32:
-            return Type("int", signed=True)
+        if width == 32:
+            return Type("int", signed=typ.signed is not False)
         return typ
 
     def is_char_array_string(self, typ: Type | None, child: Init) -> bool:
@@ -1534,6 +2011,8 @@ class Checker:
             return existing
         original_typ = typ
         typ = self.resolve_type(typ)
+        if self.is_int128(typ):
+            return None
         if typ is None or typ.kind not in {"struct", "union", "array"}:
             return None
         string_expression = initializer.value
@@ -1567,6 +2046,16 @@ class Checker:
 
     def check_initializer(self, initializer: Init, typ: Type | None) -> None:
         typ = self.resolve_type(typ)
+        if self.is_int128(typ):
+            if initializer.designators:
+                self.error("designator in a scalar __int128 initializer", initializer)
+            if initializer.children:
+                self.check_initializer(initializer.children[0], typ)
+            elif initializer.value is not None:
+                value_type = self.check_expr(initializer.value)
+                if not self.assignment_compatible(typ, value_type):
+                    self.error(f"cannot initialize {typ} with {value_type}", initializer.value)
+            return
         if typ is not None and typ.kind in {"struct", "union", "array"} and \
                 (initializer.children or initializer.designators):
             plan = self.prepare_initializer(initializer, typ)
@@ -1636,11 +2125,18 @@ class Checker:
         value = self.resolve_type(value)
         if target is None or value is None:
             return True
+        if self.is_integer(target) and self.is_integer(value):
+            return True
         if target.kind == "array" and value.kind == "pointer":
             if value.element and value.element.kind == "void":
                 return True
             return self.compatible(target.element, value.element)
         if target.kind == "pointer" and value.kind == "function":
+            # PostgreSQL stores some function designators in a void * private
+            # state and casts them back to the precise function type later.
+            # This is the usual compiler function-to-object-pointer extension.
+            if target.element and target.element.kind == "void":
+                return True
             return bool(target.element and target.element.kind == "function" and
                         self.compatible(target.element.return_type, value.return_type))
         if target.kind == "function" and value.kind == "pointer":
@@ -1680,6 +2176,23 @@ class Checker:
 
     def check_expr(self, expression: Expr) -> Type:
         kind = expression.kind
+        if kind == "stmt_expr":
+            self.scopes.append({})
+            self.typedefs.append({})
+            self.tags.append({})
+            result = Type("void")
+            for index, child in enumerate(expression.children):
+                if isinstance(child, Declaration):
+                    self.check_declaration(child)
+                elif index == len(expression.children) - 1 and child.kind == "expr":
+                    result = self.check_expr(child.children[0])
+                else:
+                    self.check_statement(child)
+            self.tags.pop()
+            self.typedefs.pop()
+            self.scopes.pop()
+            expression.extra["type"] = result
+            return result
         result: Type | None = None
         if kind == "constant":
             text = expression.value
@@ -1740,7 +2253,16 @@ class Checker:
                 if self.program.includes and expression.value.isupper():
                     # Macros such as INT_MAX and O_RDONLY are defined by the
                     # system header retained in the generated translation unit.
-                    result = Type("int", signed=True)
+                    # Floating constants must keep their floating type: the
+                    # native backend also recognizes them when a header was
+                    # retained without macro expansion.
+                    if expression.value in {"FLT_MAX", "FLT_MIN", "FLT_EPSILON", "HUGE_VALF"}:
+                        result = Type("float")
+                    elif expression.value in {"DBL_MAX", "DBL_MIN", "DBL_EPSILON",
+                                               "NAN", "INFINITY", "HUGE_VAL", "HUGE_VALL"}:
+                        result = Type("double")
+                    else:
+                        result = Type("int", signed=True)
                     expression.extra["type"] = result
                     return result
                 self.error(f"use of undeclared identifier '{expression.value}'", expression)
@@ -1797,6 +2319,8 @@ class Checker:
             elif op in {"==", "!=", "<", "<=", ">", ">="}:
                 if not self.is_scalar(left) or not self.is_scalar(right):
                     self.error(f"invalid operands to '{op}'", expression)
+                if self.is_integer(left) and self.is_integer(right):
+                    expression.extra["comparison_type"] = self.usual_arithmetic(left, right)
                 result = Type("int", signed=True)
             elif op in {"+", "-"} and (left.kind in {"pointer", "array"} or right.kind in {"pointer", "array"}):
                 left_pointer = left.kind in {"pointer", "array"}
@@ -1845,6 +2369,13 @@ class Checker:
                 result = self.usual_arithmetic(yes, no) if self.is_scalar(yes) and self.is_scalar(no) else yes
         elif kind == "call":
             callee_node = expression.children[0]
+            if callee_node.kind == "name" and callee_node.value == "__builtin_expect":
+                if len(expression.children) != 3:
+                    self.error("__builtin_expect expects two arguments", expression)
+                result = self.check_expr(expression.children[1])
+                self.check_expr(expression.children[2])
+                expression.extra["type"] = result
+                return result
             if callee_node.kind == "name" and callee_node.value in \
                     ATOMIC_VALUE_BUILTINS | ATOMIC_VOID_BUILTINS | ATOMIC_INT_BUILTINS:
                 return self.check_atomic_builtin(expression)
@@ -1915,24 +2446,38 @@ class Checker:
             result = self.promote_bitfield(field) if field.declarator is not None and field.declarator.bitfield_width is not None else field.type
         elif kind == "cast":
             result = self.resolve_type(expression.value)
+            expression.extra["resolved_type"] = result
             self.check_expr(expression.children[0])
         elif kind in {"sizeof", "sizeof_type", "alignof", "alignof_type"}:
             if kind.endswith("_type"):
-                self.resolve_type(expression.value)
+                resolved = self.resolve_type(expression.value)
+                expression.extra["resolved_type"] = resolved
+                self.check_array_length_expressions(resolved)
             else:
                 self.check_expr(expression.children[0])
             result = Type("long", signed=False)
         elif kind == "compound_literal":
             result = self.resolve_type(expression.value)
+            expression.extra["resolved_type"] = result
             initializer = expression.extra.get("initializer")
             if initializer:
                 self.check_initializer(initializer, result)
+                # Type resolution returns copies of array types.  The
+                # initializer flattener may infer the bound on another copy,
+                # so retain it on the type used by sizeof and the backend.
+                if result is not None and result.kind == "array" and result.length is None:
+                    inferred = self.array_initializer_length(initializer)
+                    if inferred is not None:
+                        result.length = Expr("constant", str(inferred))
+                        if expression.value.kind == "array" and expression.value.length is None:
+                            expression.value.length = result.length
         elif kind == "offsetof":
-            self.resolve_type(expression.extra["type_name"])
+            expression.extra["resolved_type_name"] = self.resolve_type(expression.extra["type_name"])
             result = Type("long", signed=False)
         elif kind == "va_arg":
             self.check_expr(expression.children[0])
             result = self.resolve_type(expression.extra["type_name"])
+            expression.extra["resolved_type_name"] = result
         elif kind == "types_compatible":
             left, right = expression.extra["types"]
             result = Type("int", signed=True)
@@ -1969,6 +2514,13 @@ class Checker:
         if typ.kind in {"bool", "char", "short", "enum"}:
             return Type("int", signed=True)
         return typ
+
+    def default_argument_promote(self, typ: Type | None) -> Type | None:
+        typ = self.resolve_type(typ)
+        promoted = self.integer_promote(typ)
+        if promoted is not None and promoted.kind == "float":
+            return Type("double")
+        return promoted
 
     def merge_conditional_types(self, left: Type, right: Type) -> Type | None:
         left = self.resolve_type(left)
@@ -2011,7 +2563,21 @@ class Checker:
         result = left.copy()
         result.qualifiers = tuple(dict.fromkeys(left.qualifiers + right.qualifiers))
         if left.kind == "pointer":
-            result.element = self.merge_conditional_type(left.element, right.element)
+            if self.same_type(left.element, right.element):
+                if left.element.kind == right.element.kind and \
+                        left.element.kind not in {"array", "pointer", "function"}:
+                    result.element = left.element
+                else:
+                    result.element = self.merge_conditional_type(left.element, right.element)
+            elif left.element is not None and left.element.kind == "void":
+                result.element = right.element
+            elif right.element is not None and right.element.kind == "void":
+                result.element = left.element
+            else:
+                # Pointer element types are not arithmetic operands.  In
+                # particular, conditional char arrays must remain char *,
+                # not become int * through integer promotion.
+                result.element = left.element
         elif left.kind == "array":
             left_length = None
             right_length = None
@@ -2035,7 +2601,13 @@ class Checker:
                 result.length = right.length
             else:
                 result.length = None
-            result.element = self.merge_conditional_type(left.element, right.element)
+            if left.element.kind == right.element.kind and \
+                    left.element.kind not in {"array", "pointer", "function"}:
+                # Array decay preserves the element type; do not apply the
+                # arithmetic integer promotions to, for example, char data.
+                result.element = left.element
+            else:
+                result.element = self.merge_conditional_type(left.element, right.element)
         elif left.kind == "function":
             result.return_type = self.merge_conditional_type(left.return_type, right.return_type)
         return result
@@ -2059,6 +2631,12 @@ class Checker:
                 return left if float_rank[left.kind] >= float_rank[right.kind] else right
             return left if left_float else right
         if self.is_integer(left) and self.is_integer(right):
+            if self.is_int128(left) or self.is_int128(right):
+                if self.is_int128(left) and self.is_int128(right):
+                    result = left.copy()
+                    result.signed = left.signed is not False and right.signed is not False
+                    return result
+                return left if self.is_int128(left) else right
             rank = {"int": 3, "long": 4, "long_long": 5}
             bits = {"int": 32, "long": 64, "long_long": 64}
             left_rank = rank.get(left.kind, 3)

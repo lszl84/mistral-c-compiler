@@ -18,7 +18,7 @@ from .ast import Declaration, Expr, Field, FunctionDef, Init, Param, Program, St
 from .errors import CompileError, SourceLocation
 from .native import integer_value, load_immediate, u32
 from .native_object import MachOObject, ObjectSymbol, ObjectRelocation
-from .darwin_constants import ERRNO_CONSTANTS, POSIX_CONSTANTS
+from .darwin_constants import ERRNO_CONSTANTS, POSIX_CONSTANTS, STDINT_CONSTANTS, ZLIB_CONSTANTS
 
 
 # Register numbers: x0..x30, sp/xzr = 31.
@@ -77,6 +77,10 @@ def lsrv(rd: int, rn: int, rm: int) -> int:
     return rr(0x9AC02400, rd, rn, rm)
 
 
+def umulh(rd: int, rn: int, rm: int) -> int:
+    return rr(0x9BC07C00, rd, rn, rm)
+
+
 def add_imm(rd: int, rn: int, immediate: int) -> int:
     return ri(0x91000000, rd, rn, immediate)
 
@@ -125,8 +129,20 @@ def scvtf_d_from_x(rd: int, rn: int) -> int:
     return 0x9E620000 | (rn << 5) | rd
 
 
+def ucvtf_d_from_x(rd: int, rn: int) -> int:
+    return 0x9E630000 | (rn << 5) | rd
+
+
+def ucvtf_s_from_w(rd: int, rn: int) -> int:
+    return 0x1E230000 | (rn << 5) | rd
+
+
 def fcvtzs_x_from_d(rd: int, rn: int) -> int:
     return 0x9E780000 | (rn << 5) | rd
+
+
+def fcvtzu_x_from_d(rd: int, rn: int) -> int:
+    return 0x9E790000 | (rn << 5) | rd
 
 
 def fp_register(base: int, rd: int, rn: int, rm: int) -> int:
@@ -137,28 +153,90 @@ def blr(register: int) -> int:
     return 0xD63F0000 | (register << 5)
 
 
-def ldr(rt: int, rn: int, offset: int = 0) -> int:
-    if offset % 8:
-        raise ValueError("64-bit load offset must be aligned")
-    return 0xF9400000 | ((offset // 8) << 10) | (rn << 5) | rt
+@dataclass
+class InstructionSequence:
+    words: list[int]
 
 
-def load_w(rt: int, rn: int, offset: int = 0) -> int:
-    if offset % 4:
-        raise ValueError("32-bit load offset must be aligned")
-    return 0xB9400000 | ((offset // 4) << 10) | (rn << 5) | rt
+def _memory_instruction(base: int, rt: int, rn: int, offset: int, scale: int):
+    if offset % scale:
+        raise ValueError("memory offset must be aligned")
+    if 0 <= offset <= 4095 * scale:
+        return base | ((offset // scale) << 10) | (rn << 5) | rt
+    # x17 is reserved for large frame/address displacements.  Avoid it when
+    # it is itself an operand; x16 is the indirect-call scratch register.
+    scratch = 17 if rt != 17 and rn != 17 else 16 if rt != 16 and rn != 16 else 15
+    if scratch in {rt, rn}:
+        raise ValueError("no scratch register for large memory offset")
+    words: list[int] = []
+    remaining = offset
+    if remaining >= 0:
+        while remaining > 4095:
+            words.append(add_imm(scratch, rn, 4095))
+            rn = scratch
+            remaining -= 4095
+        if remaining:
+            words.append(add_imm(scratch, rn, remaining))
+    else:
+        remaining = -remaining
+        while remaining > 4095:
+            words.append(sub_imm(scratch, rn, 4095))
+            rn = scratch
+            remaining -= 4095
+        if remaining:
+            words.append(sub_imm(scratch, rn, remaining))
+    words.append(base | (scratch << 5) | rt)
+    return InstructionSequence(words)
 
 
-def str_reg(rt: int, rn: int, offset: int = 0) -> int:
-    if offset % 8:
-        raise ValueError("64-bit store offset must be aligned")
-    return 0xF9000000 | ((offset // 8) << 10) | (rn << 5) | rt
+def ldr(rt: int, rn: int, offset: int = 0):
+    return _memory_instruction(0xF9400000, rt, rn, offset, 8)
 
 
-def store_w(rt: int, rn: int, offset: int = 0) -> int:
-    if offset % 4:
-        raise ValueError("32-bit store offset must be aligned")
-    return 0xB9000000 | ((offset // 4) << 10) | (rn << 5) | rt
+def load_w(rt: int, rn: int, offset: int = 0):
+    return _memory_instruction(0xB9400000, rt, rn, offset, 4)
+
+
+def str_reg(rt: int, rn: int, offset: int = 0):
+    return _memory_instruction(0xF9000000, rt, rn, offset, 8)
+
+
+def store_w(rt: int, rn: int, offset: int = 0):
+    return _memory_instruction(0xB9000000, rt, rn, offset, 4)
+
+
+def ldaxr(rt: int, rn: int, size: int = 8) -> int:
+    """Load-acquire exclusive, using the baseline ARMv8 encoding."""
+    if size == 8:
+        return 0xC85FFC00 | (rn << 5) | rt
+    if size == 4:
+        return 0x885FFC00 | (rn << 5) | rt
+    raise ValueError("ldaxr supports only 32- and 64-bit objects")
+
+
+def stlxr(rs: int, rt: int, rn: int, size: int = 8) -> int:
+    """Store-release exclusive, using the baseline ARMv8 encoding."""
+    if size == 8:
+        return 0xC800FC00 | (rs << 16) | (rn << 5) | rt
+    if size == 4:
+        return 0x8800FC00 | (rs << 16) | (rn << 5) | rt
+    raise ValueError("stlxr supports only 32- and 64-bit objects")
+
+
+def ldar(rt: int, rn: int, size: int = 8) -> int:
+    if size == 8:
+        return 0xC8DFFC00 | (rn << 5) | rt
+    if size == 4:
+        return 0x88DFFC00 | (rn << 5) | rt
+    raise ValueError("ldar supports only 32- and 64-bit objects")
+
+
+def stlr(rt: int, rn: int, size: int = 8) -> int:
+    if size == 8:
+        return 0xC89FFC00 | (rn << 5) | rt
+    if size == 4:
+        return 0x889FFC00 | (rn << 5) | rt
+    raise ValueError("stlr supports only 32- and 64-bit objects")
 
 
 @dataclass
@@ -171,16 +249,20 @@ class Branch:
 
 class CodeBuilder:
     def __init__(self):
-        self.items: list[int | Branch] = []
+        self.items: list[int | Branch | InstructionSequence] = []
         self.labels: dict[str, int] = {}
         self.counter = 0
         self.relocations: list[ObjectRelocation] = []
 
-    def emit(self, instruction: int) -> None:
-        self.items.append(instruction)
+    def emit(self, instruction) -> None:
+        if isinstance(instruction, InstructionSequence):
+            self.items.extend(instruction.words)
+        else:
+            self.items.append(instruction)
 
-    def emit_many(self, instructions: Iterable[int]) -> None:
-        self.items.extend(instructions)
+    def emit_many(self, instructions: Iterable) -> None:
+        for instruction in instructions:
+            self.emit(instruction)
 
     def label(self, name: str) -> None:
         if name in self.labels:
@@ -248,7 +330,8 @@ class FunctionContext:
     def __init__(self, compiler: "ScalarCompiler", function: FunctionDef,
                  slots: dict[str, int], frame_size: int,
                  types: dict[str, Type] | None = None, local_bytes: int | None = None,
-                 static_symbols: dict[str, ObjectSymbol] | None = None):
+                 static_symbols: dict[str, ObjectSymbol] | None = None,
+                 temp_capacity: int | None = None):
         self.compiler = compiler
         self.function = function
         self.slots = slots
@@ -257,10 +340,12 @@ class FunctionContext:
         self.symbol_slots: dict[int, int] = {}
         self.symbol_types: dict[int, Type] = {}
         self.symbol_static: dict[int, ObjectSymbol] = {}
+        self.external_objects: dict[int, ObjectSymbol] = {}
         self.reference_params: set[int] = set()
         self.frame_size = frame_size
         self.temp_base = self.compiler.align(local_bytes if local_bytes is not None else len(slots) * 8, 8)
         self.temp_depth = 0
+        self.temp_capacity = temp_capacity or compiler.temp_capacity
         self.break_labels: list[str] = []
         self.continue_labels: list[str] = []
         self.switch_labels: list[dict[int, str]] = []
@@ -277,16 +362,20 @@ class FunctionContext:
         self.continue_depths: list[int] = []
         self.break_depths: list[int] = []
         self.label_vla_slots: dict[str, set[int]] = {}
+        self.literal_blocks: list[list[int]] = []
         self.vla_size_slots = dict(compiler.current_vla_size_slots)
         self.vla_size_names = dict(compiler.current_vla_size_names)
         self.vla_suffix_slots = {key: list(value) for key, value in compiler.current_vla_suffix_slots.items()}
         self.vla_suffix_names = {key: list(value) for key, value in compiler.current_vla_suffix_names.items()}
 
     def alloc_temp(self, count: int = 1) -> int:
-        if self.temp_depth + count > 32:
+        if not self.compiler.measure_temp and self.temp_depth + count > self.temp_capacity:
             self.compiler.error("native expression temporary limit exceeded", self.function)
         result = self.temp_base + self.temp_depth * 8
         self.temp_depth += count
+        name = self.function.name
+        self.compiler.temp_high_water[name] = max(
+            self.compiler.temp_high_water.get(name, 0), self.temp_depth)
         return result
 
     def release_temp(self, count: int = 1) -> None:
@@ -297,11 +386,17 @@ class FunctionContext:
 
 
 class ScalarCompiler:
-    def __init__(self, program: Program, filename: str = "<input>"):
+    def __init__(self, program: Program, filename: str = "<input>",
+                 temp_capacities: dict[str, int] | None = None,
+                 measure_temp: bool = False):
         self.program = program
         self.filename = filename
+        self.temp_capacities = temp_capacities or {}
+        self.measure_temp = measure_temp
+        self.temp_high_water: dict[str, int] = {}
         self.builder = CodeBuilder()
         self.frame_reg = SP
+        self.temp_capacity = 256
         self.current_vla_symbols: set[int] = set()
         self.current_vla_names: set[str] = set()
         self.current_vla_size_slots: dict[int, int] = {}
@@ -358,11 +453,15 @@ class ScalarCompiler:
         }
         self.integer_constants.update(ERRNO_CONSTANTS)
         self.integer_constants.update(POSIX_CONSTANTS)
+        self.integer_constants.update(STDINT_CONSTANTS)
+        self.integer_constants.update(ZLIB_CONSTANTS)
         self.double_constants = {
             "DBL_MAX": float.fromhex("0x1.fffffffffffffp+1023"),
             "DBL_MIN": float.fromhex("0x1.0p-1022"),
             "DBL_EPSILON": float.fromhex("0x1.0p-52"),
             "NAN": float("nan"), "INFINITY": float("inf"),
+            "HUGE_VAL": float("inf"), "HUGE_VALF": float("inf"),
+            "HUGE_VALL": float("inf"),
         }
 
     def error(self, message: str, node=None):
@@ -420,7 +519,7 @@ class ScalarCompiler:
         declarator = field.declarator
         if declarator is None or declarator.bitfield_width is None:
             return None
-        width = integer_value(declarator.bitfield_width)
+        width = self.native_integer(declarator.bitfield_width)
         if width is None or width < 0:
             self.error("native backend requires a constant nonnegative bitfield width", declarator)
         return width
@@ -507,7 +606,7 @@ class ScalarCompiler:
         if expression.kind != "member":
             return None
         base = expression.children[0]
-        base_type = base.extra.get("type") or context.types.get(base.value)
+        base_type = self.expression_type(context, base)
         return self.bitfield_info(base_type, expression.value)
 
     def is_vla_type(self, typ: Type | None) -> bool:
@@ -581,13 +680,20 @@ class ScalarCompiler:
         # pointers, long, double, functions, and other scalar slots
         return 8
 
+    def is_small_aggregate(self, typ: Type | None) -> bool:
+        typ = self.resolve_type(typ)
+        return (typ is not None and typ.kind in {"struct", "union"} and
+                0 < self.type_size(typ) <= 16)
+
     def collect_locals(self, function: FunctionDef) -> tuple[dict[str, int], dict[str, Type], int, dict[str, ObjectSymbol]]:
+        from .parser import decl_name
         slots: dict[str, int] = {}
         types: dict[str, Type] = {}
         static_symbols: dict[str, ObjectSymbol] = {}
         self.current_symbol_slots: dict[int, int] = {}
         self.current_symbol_types: dict[int, Type] = {}
         self.current_symbol_static: dict[int, ObjectSymbol] = {}
+        self.current_external_objects: dict[int, ObjectSymbol] = {}
         self.current_reference_params: set[int] = set()
         self.current_vla_symbols = set()
         self.current_vla_names = set()
@@ -608,7 +714,7 @@ class ScalarCompiler:
             aggregate = typ is not None and typ.kind in {"struct", "union", "array"}
             vla = self.is_vla_type(typ)
             alignment = self.type_alignment(typ) if aggregate or typ.alignment is not None else 8
-            if vla:
+            if aggregate or typ.alignment is not None:
                 alignment = max(8, alignment)
             offset = self.align(offset, alignment)
             symbol = getattr(node, "symbol", None)
@@ -662,7 +768,23 @@ class ScalarCompiler:
             if initializer is not None:
                 self.initialize_data_child(typ, initializer, data_offset)
 
+        def walk_expression(expression: Expr) -> None:
+            if expression.kind == "stmt_expr":
+                for child in expression.children:
+                    if isinstance(child, Declaration):
+                        walk_declaration(child)
+                    elif isinstance(child, Stmt):
+                        walk_statement(child)
+                    else:
+                        walk_expression(child)
+                return
+            for child in expression.children:
+                walk_expression(child)
+
         def walk_statement(statement: Stmt) -> None:
+            for child in statement.children:
+                if isinstance(child, Expr):
+                    walk_expression(child)
             if statement.kind == "block":
                 for child in statement.children:
                     if isinstance(child, Declaration):
@@ -689,13 +811,29 @@ class ScalarCompiler:
         def walk_declaration(declaration: Declaration) -> None:
             if "typedef" in declaration.spec.storage:
                 return
-            if "extern" in declaration.spec.storage and any(
-                    declarator.resolved_type is None or declarator.resolved_type.kind != "function"
-                    for declarator in declaration.declarators):
-                self.error("native backend currently supports automatic and static locals only", declaration)
+            if "extern" in declaration.spec.storage:
+                for declarator in declaration.declarators:
+                    if declarator.resolved_type is not None and declarator.resolved_type.kind == "function":
+                        continue
+                    name = decl_name(declarator)
+                    symbol = getattr(declarator, "symbol", None)
+                    if name and symbol is not None:
+                        object_symbol = self.global_symbols.get(name)
+                        if object_symbol is None:
+                            object_symbol = ObjectSymbol(name if name.startswith("_") else "_" + name, 0, external=True, undefined=True, data=True)
+                            self.data_symbols.append(object_symbol)
+                            self.global_symbols[name] = object_symbol
+                        self.global_types[name] = declarator.resolved_type
+                        self.current_external_objects[id(symbol)] = object_symbol
+                return
             for declarator, initializer in zip(declaration.declarators, declaration.initializers):
-                from .parser import decl_name
                 name = decl_name(declarator)
+                if initializer is not None:
+                    if initializer.value is not None:
+                        walk_expression(initializer.value)
+                    for child in initializer.children:
+                        if child.value is not None:
+                            walk_expression(child.value)
                 if declarator.resolved_type is not None and declarator.resolved_type.kind == "function":
                     continue
                 declarator.resolved_type = self.infer_array_size(declarator.resolved_type, initializer)
@@ -850,6 +988,20 @@ class ScalarCompiler:
             self.initialize_data_flat(typ, child, base, plan)
             return
         typ = self.resolve_type(typ)
+        if self.is_int128_type(typ):
+            value_child = child
+            while value_child.value is None and value_child.children:
+                value_child = value_child.children[0]
+            value = value_child.value
+            if value is not None:
+                number = self.native_integer(value)
+                if number is None:
+                    floating = self.native_float(value)
+                    if floating is not None:
+                        number = int(floating)
+                if number is not None:
+                    self.write_data_scalar(base, typ, number)
+            return
         if child.children:
             if typ.kind in {"struct", "union", "array"}:
                 self.initialize_data_aggregate(typ, child, base)
@@ -1092,11 +1244,60 @@ class ScalarCompiler:
             # System declarations are supplied by the checker's built-in header
             # environment; the native backend emits references to their symbols.
             pass
+        function_defs = {external.name: external for external in self.program.externals
+                         if isinstance(external, FunctionDef)}
+        static_inline = {name for name, function in function_defs.items()
+                         if "static" in function.spec.storage and "inline" in function.spec.storage}
+        references: dict[str, set[str]] = {}
+
+        def collect_references(node, result: set[str]) -> None:
+            if isinstance(node, Expr):
+                if node.kind == "name":
+                    result.add(node.value)
+                for child in node.children:
+                    collect_references(child, result)
+                initializer = node.extra.get("initializer")
+                if initializer is not None:
+                    collect_references(initializer, result)
+            elif isinstance(node, Stmt):
+                for child in node.children:
+                    collect_references(child, result)
+            elif isinstance(node, Declaration):
+                for initializer in node.initializers:
+                    collect_references(initializer, result)
+            elif isinstance(node, Init):
+                collect_references(node.value, result)
+                for child in node.children:
+                    collect_references(child, result)
+
+        referenced: set[str] = set()
+        for external in self.program.externals:
+            if isinstance(external, FunctionDef) and external.name not in static_inline:
+                collect_references(external.body, referenced)
+            elif isinstance(external, Declaration):
+                for initializer in external.initializers:
+                    collect_references(initializer, referenced)
+        for name, function in function_defs.items():
+            refs: set[str] = set()
+            collect_references(function.body, refs)
+            references[name] = refs
+        # Inline functions referenced only by other unused inline functions are
+        # dead too.  Start with externally emitted functions and data, then
+        # follow references through the static-inline graph.
+        changed = True
+        while changed:
+            changed = False
+            for name in static_inline & referenced:
+                for ref in references[name]:
+                    if ref not in referenced:
+                        referenced.add(ref)
+                        changed = True
         for external in self.program.externals:
             if isinstance(external, Stmt) and external.kind == "static_assert":
                 continue
             if isinstance(external, FunctionDef):
-                self.functions[external.name] = external
+                if external.name not in static_inline or external.name in referenced:
+                    self.functions[external.name] = external
                 continue
             if isinstance(external, Declaration):
                 from .parser import decl_name
@@ -1115,12 +1316,24 @@ class ScalarCompiler:
                     self.atomic_stub_names.add(name)
         if self.checker is not None:
             stream_symbols = {"stdin": "__stdinp", "stdout": "__stdoutp", "stderr": "__stderrp"}
+            builtin_variables = {
+                "optarg": "optarg", "optind": "optind", "opterr": "opterr",
+                "optopt": "optopt", "tzname": "tzname", "environ": "environ",
+                "timezone": "timezone", "daylight": "daylight",
+                "in6addr_any": "in6addr_any", "in6addr_loopback": "in6addr_loopback",
+            }
             for name, symbol in self.checker.scopes[0].items():
                 if name in stream_symbols and name not in self.global_symbols:
                     stream_symbol = ObjectSymbol("_" + stream_symbols[name], 0,
                                                  external=True, undefined=True, data=True)
                     self.data_symbols.append(stream_symbol)
                     self.global_symbols[name] = stream_symbol
+                    self.global_types[name] = symbol.type
+                elif name in builtin_variables and name not in self.global_symbols:
+                    variable_symbol = ObjectSymbol("_" + builtin_variables[name], 0,
+                                                   external=True, undefined=True, data=True)
+                    self.data_symbols.append(variable_symbol)
+                    self.global_symbols[name] = variable_symbol
                     self.global_types[name] = symbol.type
                 elif symbol.kind == "function" and name not in self.functions:
                     self.external_declarations.add(name)
@@ -1150,6 +1363,10 @@ class ScalarCompiler:
 
         for function in self.functions.values():
             self.emit_function(function)
+        if self.measure_temp:
+            # The probe only needs allocation high-water marks.  Its frame
+            # layout and emitted instructions are deliberately discarded.
+            return b""
         for name in sorted(self.atomic_stub_names):
             self.builder.label("func_" + name)
             self.builder.emit(0xD65F03C0)  # ret
@@ -1181,8 +1398,7 @@ class ScalarCompiler:
         stack_bytes = 0
         for param in function.params:
             param_type = self.resolve_type(param.type)
-            if (param_type is not None and param_type.kind in {"struct", "union"} and
-                    self.type_size(param_type) in {8, 16}):
+            if self.is_small_aggregate(param_type):
                 aggregate_size = self.type_size(param_type)
                 registers_needed = (aggregate_size + 7) // 8
                 if integer_argument + registers_needed <= 8:
@@ -1202,8 +1418,47 @@ class ScalarCompiler:
                     stack_bytes += 8
         return stack_bytes
 
+    def function_temp_capacity(self, function: FunctionDef) -> int:
+        if function.name in self.temp_capacities:
+            return self.temp_capacities[function.name]
+        nodes = 0
+        call_arguments = 0
+        compound_literals = 0
+
+        def walk(node) -> None:
+            nonlocal nodes, call_arguments, compound_literals
+            if isinstance(node, Expr):
+                nodes += 1
+                if node.kind == "call":
+                    call_arguments += max(0, len(node.children) - 1)
+                elif node.kind == "compound_literal":
+                    compound_literals += 1
+                for child in node.children:
+                    walk(child)
+                initializer = node.extra.get("initializer")
+                if initializer is not None:
+                    walk(initializer)
+            elif isinstance(node, Stmt):
+                for child in node.children:
+                    walk(child)
+            elif isinstance(node, Declaration):
+                for initializer in node.initializers:
+                    walk(initializer)
+            elif isinstance(node, Init):
+                walk(node.value)
+                for child in node.children:
+                    walk(child)
+
+        walk(function.body)
+        # A call retains its complete outgoing argument area while evaluating
+        # nested arguments.  Other expression forms can retain a few slots as
+        # well.  Bound the total by the AST size and all call arguments rather
+        # than underestimating nested expression depth.
+        return max(32, nodes * 4 + call_arguments * 2 + compound_literals + 32)
+
     def emit_function(self, function: FunctionDef) -> None:
         slots, local_types, local_bytes, static_symbols = self.collect_locals(function)
+        temp_capacity = self.function_temp_capacity(function)
         use_fp = bool(self.current_vla_symbols)
         self.frame_reg = FP if use_fp else SP
         function_type = self.resolve_type(function.declarator.resolved_type)
@@ -1249,16 +1504,18 @@ class ScalarCompiler:
             local_bytes = hidden_ptr_slot + 8
         # Locals, temporary expression storage, saved LR, and alignment.
         if dynamic_frame:
-            lr_slot = self.align(local_bytes + 32 * 8, 8)
+            lr_slot = self.align(local_bytes + temp_capacity * 8, 8)
             required = lr_slot + 16
             frame_size = self.align(required, stack_alignment) + stack_alignment
         else:
             lr_slot = None
-            frame_size = self.align(local_bytes + 32 * 8 + 16, 16)
+            frame_size = self.align(local_bytes + temp_capacity * 8 + 16, 16)
             lr_slot = frame_size - 8
         context = FunctionContext(self, function, slots, frame_size,
                                   types=local_types, local_bytes=local_bytes,
-                                  static_symbols=static_symbols)
+                                  static_symbols=static_symbols,
+                                  temp_capacity=temp_capacity)
+        context.external_objects = self.current_external_objects
         context.va_entry_slot = va_entry_slot
         context.aggregate_return_slot = aggregate_return_slot
         context.hidden_ptr_slot = hidden_ptr_slot
@@ -1270,6 +1527,7 @@ class ScalarCompiler:
         context.symbol_slots = self.current_symbol_slots
         context.symbol_types = self.current_symbol_types
         context.symbol_static = self.current_symbol_static
+        context.external_objects = self.current_external_objects
         context.reference_params = self.current_reference_params
         self.builder.label("func_" + function.name)
         if use_fp:
@@ -1323,12 +1581,9 @@ class ScalarCompiler:
             param_key = id(param_symbol) if param_symbol is not None else id(param)
             param_slot = (context.symbol_slots.get(param_key, slots[param.name])
                           if param.name else None)
-            if (param_type is not None and param_type.kind in {"struct", "union"} and
-                    self.type_size(param_type) in {8, 16}):
+            if self.is_small_aggregate(param_type):
                 aggregate_size = self.type_size(param_type)
-                if aggregate_size not in {8, 16}:
-                    self.error("native backend currently supports only 8- and 16-byte aggregate parameters", param)
-                registers_needed = aggregate_size // 8
+                registers_needed = (aggregate_size + 7) // 8
                 if integer_argument + registers_needed <= 8:
                     for chunk in range(registers_needed):
                         if param.name:
@@ -1337,32 +1592,32 @@ class ScalarCompiler:
                 else:
                     if param.name:
                         for chunk in range(registers_needed):
-                            self.builder.emit(ldr(0, 9, stack_offset + chunk * 8))
-                            self.builder.emit(str_reg(0, self.frame_reg, param_slot + chunk * 8))
-                    stack_offset += aggregate_size
+                            self.builder.emit(ldr(15, 9, stack_offset + chunk * 8))
+                            self.builder.emit(str_reg(15, self.frame_reg, param_slot + chunk * 8))
+                    stack_offset += self.align(aggregate_size, 8)
                 continue
             if self.is_float_type(param_type):
                 if double_argument < 8:
                     if param.name:
-                        self.builder.emit(fmov_w_from_s(0, double_argument))
-                        self.builder.emit(store_w(0, self.frame_reg, param_slot))
+                        self.builder.emit(fmov_w_from_s(15, double_argument))
+                        self.builder.emit(store_w(15, self.frame_reg, param_slot))
                     double_argument += 1
                 else:
                     if param.name:
-                        self.builder.emit(load_w(0, 9, stack_offset))
-                        self.builder.emit(store_w(0, self.frame_reg, param_slot))
+                        self.builder.emit(load_w(15, 9, stack_offset))
+                        self.builder.emit(store_w(15, self.frame_reg, param_slot))
                     stack_offset += 4
                 continue
             if self.is_floating_type(param_type):
                 if double_argument < 8:
                     if param.name:
-                        self.builder.emit(fmov_x_from_d(0, double_argument))
-                        self.builder.emit(str_reg(0, self.frame_reg, param_slot))
+                        self.builder.emit(fmov_x_from_d(15, double_argument))
+                        self.builder.emit(str_reg(15, self.frame_reg, param_slot))
                     double_argument += 1
                 else:
                     if param.name:
-                        self.builder.emit(ldr(0, 9, stack_offset))
-                        self.builder.emit(str_reg(0, self.frame_reg, param_slot))
+                        self.builder.emit(ldr(15, 9, stack_offset))
+                        self.builder.emit(str_reg(15, self.frame_reg, param_slot))
                     stack_offset += 8
             else:
                 if integer_argument < 8:
@@ -1371,8 +1626,8 @@ class ScalarCompiler:
                     integer_argument += 1
                 else:
                     if param.name:
-                        self.builder.emit(ldr(0, 9, stack_offset))
-                        self.builder.emit(str_reg(0, self.frame_reg, param_slot))
+                        self.builder.emit(ldr(15, 9, stack_offset))
+                        self.builder.emit(str_reg(15, self.frame_reg, param_slot))
                     stack_offset += 8
         context.va_stack_offset = stack_offset
         context.label_vla_slots = self.collect_vla_label_slots(function.body, context)
@@ -1383,7 +1638,8 @@ class ScalarCompiler:
         return_type = self.resolve_type(function.return_type)
         if self.is_float_type(return_type):
             self.builder.emit(fmov_s_from_w(0, 0))
-        if return_type is not None and return_type.kind in {"struct", "union"} and self.type_size(return_type) == 16:
+        if return_type is not None and return_type.kind in {"struct", "union"} and \
+                0 < self.type_size(return_type) <= 16:
             self.builder.emit_many(load_immediate(1, 0))
         if return_type is not None and return_type.kind in {"struct", "union"} and self.type_size(return_type) > 16:
             self.builder.emit(ldr(0, self.frame_reg, context.hidden_ptr_slot))
@@ -1496,6 +1752,17 @@ class ScalarCompiler:
         cleanup = [slot for slot in current_slots if slot not in target_slots]
         self.emit_vla_cleanup(context, cleanup)
 
+    def emit_truth(self, context: FunctionContext, expression: Expr) -> None:
+        """Produce a scalar nonzero test, including for 128-bit integers."""
+        if self.is_int128_type(expression.extra.get("type")):
+            self.emit_expr(context, expression)
+            b = self.builder
+            b.emit(ldr(1, 0))
+            b.emit(ldr(2, 0, 8))
+            b.emit(or_reg(0, 1, 2))
+        else:
+            self.emit_expr(context, expression)
+
     def emit_statement(self, context: FunctionContext, statement: Stmt) -> None:
         kind = statement.kind
         b = self.builder
@@ -1506,6 +1773,7 @@ class ScalarCompiler:
             return
         if kind == "block":
             context.vla_blocks.append([])
+            context.literal_blocks.append([])
             for child in statement.children:
                 if isinstance(child, Declaration):
                     self.emit_declaration(context, child)
@@ -1513,24 +1781,41 @@ class ScalarCompiler:
                     self.emit_statement(context, child)
             size_slots = context.vla_blocks.pop()
             self.emit_vla_cleanup(context, size_slots)
+            literal_count = context.literal_blocks.pop()
+            if literal_count:
+                context.release_temp(sum(literal_count))
             return
         if kind == "return":
             return_type = self.resolve_type(context.function.return_type)
             if return_type is not None and return_type.kind in {"struct", "union"}:
                 aggregate_size = self.type_size(return_type)
                 if statement.children:
-                    self.emit_expr(context, statement.children[0])
                     if aggregate_size <= 16:
-                        if aggregate_size == 16:
-                            b.emit(ldr(1, 0, 8))
-                        b.emit(ldr(0, 0))
+                        # Allocate copy pointers before evaluating the value so
+                        # nested aggregate expressions cannot reuse these slots.
+                        temporary = context.alloc_temp(2)
+                        self.emit_expr(context, statement.children[0])
+                        # Copy through the reserved return slot.  It is always
+                        # 16 bytes, so both eightbytes can be loaded without
+                        # reading beyond a partial final aggregate object.
+                        b.emit(str_reg(0, self.frame_reg, temporary + 8))
+                        self.emit_address_offset(0, self.frame_reg,
+                                                 context.aggregate_return_slot)
+                        b.emit(str_reg(0, self.frame_reg, temporary))
+                        self.emit_aggregate_copy(context, return_type,
+                                                 temporary, temporary + 8)
+                        b.emit(ldr(1, self.frame_reg,
+                                   context.aggregate_return_slot + 8))
+                        b.emit(ldr(0, self.frame_reg, context.aggregate_return_slot))
+                        context.release_temp(2)
                     else:
+                        self.emit_expr(context, statement.children[0])
                         b.emit(ldr(1, self.frame_reg, context.hidden_ptr_slot))
                         self.emit_aggregate_copy_registers(0, 1, aggregate_size)
                         b.emit(ldr(0, self.frame_reg, context.hidden_ptr_slot))
                 else:
                     b.emit_many(load_immediate(0, 0))
-                    if aggregate_size == 16:
+                    if aggregate_size > 8:
                         b.emit_many(load_immediate(1, 0))
                     elif aggregate_size > 16:
                         b.emit(ldr(0, self.frame_reg, context.hidden_ptr_slot))
@@ -1553,7 +1838,7 @@ class ScalarCompiler:
         if kind == "if":
             otherwise = b.new_label("else")
             end = b.new_label("endif")
-            self.emit_expr(context, statement.children[0])
+            self.emit_truth(context, statement.children[0])
             b.branch("cbz", otherwise, register=0)
             self.emit_statement(context, statement.children[1])
             if len(statement.children) > 2:
@@ -1573,7 +1858,7 @@ class ScalarCompiler:
             context.break_labels.append(end)
             context.continue_depths.append(loop_depth)
             context.break_depths.append(loop_depth)
-            self.emit_expr(context, statement.children[0])
+            self.emit_truth(context, statement.children[0])
             b.branch("cbz", end, register=0)
             self.emit_statement(context, statement.children[1])
             b.branch("b", start)
@@ -1595,7 +1880,7 @@ class ScalarCompiler:
             context.break_depths.append(loop_depth)
             self.emit_statement(context, statement.children[0])
             b.label(continue_label)
-            self.emit_expr(context, statement.children[1])
+            self.emit_truth(context, statement.children[1])
             b.branch("cbnz", start, register=0)
             b.label(end)
             context.continue_labels.pop()
@@ -1609,6 +1894,7 @@ class ScalarCompiler:
             for_scope = isinstance(init, Declaration)
             if for_scope:
                 context.vla_blocks.append([])
+                context.literal_blocks.append([])
             if isinstance(init, Declaration):
                 self.emit_declaration(context, init)
             elif init is not None:
@@ -1623,7 +1909,7 @@ class ScalarCompiler:
             context.continue_depths.append(loop_depth)
             context.break_depths.append(outer_depth)
             if condition is not None:
-                self.emit_expr(context, condition)
+                self.emit_truth(context, condition)
                 b.branch("cbz", end, register=0)
             self.emit_statement(context, body)
             b.label(continue_label)
@@ -1638,6 +1924,9 @@ class ScalarCompiler:
             if for_scope:
                 size_slots = context.vla_blocks.pop()
                 self.emit_vla_cleanup(context, size_slots)
+                literal_count = context.literal_blocks.pop()
+                if literal_count:
+                    context.release_temp(sum(literal_count))
             return
         if kind == "break":
             if not context.break_labels:
@@ -1756,6 +2045,7 @@ class ScalarCompiler:
                                          address_temp=destination)
                 context.release_temp()
             elif target is not None and target.kind in {"struct", "union", "array"} and \
+                    not self.is_int128_type(target) and \
                     child.value is not None and not self.is_string_array(target, child.value):
                 destination = context.alloc_temp()
                 source = context.alloc_temp()
@@ -1776,6 +2066,12 @@ class ScalarCompiler:
         typ = self.resolve_type(typ)
         b = self.builder
         self.emit_zero_memory(context, base_temp, self.type_size(typ))
+        if self.is_int128_type(typ):
+            if init.children:
+                self.emit_initializer_child(context, typ, init.children[0], base_temp, 0)
+            elif init.value is not None:
+                self.emit_initializer_child(context, typ, init, base_temp, 0)
+            return
         plan = getattr(init, "extra", {}).get("flat_initializer")
         if plan is not None:
             self.emit_flat_initializer(context, typ, init, base_temp, plan)
@@ -1863,6 +2159,23 @@ class ScalarCompiler:
         if offset:
             self.emit_address_offset(0, 0, offset)
         b.emit(str_reg(0, self.frame_reg, destination))
+        if self.is_int128_type(typ):
+            value_child = child
+            while value_child.value is None and value_child.children:
+                value_child = value_child.children[0]
+            if value_child.value is not None:
+                value_expression = value_child.value
+                if not self.is_int128_type(value_expression.extra.get("type")):
+                    value_expression = Expr("cast", typ, [value_expression],
+                                            extra={"resolved_type": typ, "type": typ},
+                                            line=value_expression.line, column=value_expression.column)
+                source = context.alloc_temp()
+                self.emit_expr(context, value_expression)
+                b.emit(str_reg(0, self.frame_reg, source))
+                self.emit_aggregate_copy(context, typ, destination, source)
+                context.release_temp()
+            context.release_temp()
+            return
         if child.children:
             if typ.kind in {"struct", "union", "array"}:
                 self.emit_aggregate_initializer(context, typ, child, destination)
@@ -1984,7 +2297,12 @@ class ScalarCompiler:
                 self.builder.emit(str_reg(0, self.frame_reg, destination))
                 if typ.kind in {"struct", "union"} and initializer.value is not None and not initializer.children:
                     source = context.alloc_temp()
-                    self.emit_expr(context, initializer.value)
+                    value_expression = initializer.value
+                    if self.is_int128_type(typ) and not self.is_int128_type(value_expression.extra.get("type")):
+                        value_expression = Expr("cast", typ, [value_expression],
+                                                extra={"resolved_type": typ, "type": typ},
+                                                line=value_expression.line, column=value_expression.column)
+                    self.emit_expr(context, value_expression)
                     self.builder.emit(str_reg(0, self.frame_reg, source))
                     self.emit_aggregate_copy(context, typ, destination, source)
                     context.release_temp()
@@ -1998,6 +2316,8 @@ class ScalarCompiler:
             else:
                 value_temp = context.alloc_temp()
                 self.emit_expr(context, initializer.value)
+                if self.is_int128_type(initializer.value.extra.get("type")) and not self.is_int128_type(typ):
+                    self.builder.emit(ldr(0, 0))
                 if self.is_double_type(typ):
                     self.emit_to_double(initializer.value.extra.get("type"))
                 else:
@@ -2009,7 +2329,24 @@ class ScalarCompiler:
                 context.release_temp()
 
     # ---- expression generation -----------------------------------------
-    def field_info(self, typ: Type | None, name: str) -> tuple[int, Type]:
+    def field_info(self, typ: Type | None, name: str | list) -> tuple[int, Type]:
+        if isinstance(name, list):
+            total = 0
+            current = typ
+            for component, value in name:
+                if component == "field":
+                    offset, current = self.field_info(current, value)
+                    total += offset
+                    continue
+                current = self.resolve_type(current)
+                if current is None or current.kind != "array":
+                    self.error("array designator requires an array type")
+                index = self.native_integer(value)
+                if index is None:
+                    self.error("native offsetof array index must be constant", value)
+                total += index * self.type_size(current.element)
+                current = current.element
+            return total, self.resolve_type(current)
         if "." in name:
             first, rest = name.split(".", 1)
             offset, nested_type = self.field_info(typ, first)
@@ -2035,28 +2372,52 @@ class ScalarCompiler:
     def emit_lvalue_address(self, context: FunctionContext, expression: Expr) -> None:
         kind = expression.kind
         b = self.builder
+        if kind == "tmp_lvalue":
+            b.emit(ldr(0, self.frame_reg, expression.extra["address_temp"]))
+            return
+        if kind == "compound_literal":
+            self.emit_compound_literal_address(context, expression)
+            return
         if kind == "name":
             symbol = expression.extra.get("symbol")
-            if (symbol is not None and symbol.kind == "function") or \
-                    (symbol is None and (expression.value in self.functions or
-                                         expression.value in self.external_declarations or
-                                         expression.value in self.atomic_stub_names)):
+            if symbol is not None and symbol.kind == "function":
+                self.emit_function_address(expression.value)
+                return
+            if symbol is None and (expression.value in self.functions or
+                                   expression.value in self.external_declarations or
+                                   expression.value in self.atomic_stub_names):
                 self.emit_function_address(expression.value)
                 return
             key = id(symbol) if symbol is not None else None
-            vla_size_slot = context.vla_size_slots.get(key, context.vla_size_names.get(expression.value))
+            if symbol is not None:
+                vla_size_slot = context.vla_size_slots.get(key)
+                if vla_size_slot is not None:
+                    pointer_slot = context.symbol_slots.get(key)
+                    if pointer_slot is None:
+                        self.error(f"native backend cannot resolve VLA '{expression.value}'", expression)
+                    b.emit(ldr(0, self.frame_reg, pointer_slot))
+                    return
+                if key in context.reference_params:
+                    b.emit(ldr(0, self.frame_reg, context.symbol_slots[key]))
+                    return
+                if key in context.symbol_slots:
+                    self.emit_address_offset(0, self.frame_reg, context.symbol_slots[key])
+                    return
+                if key in context.symbol_static:
+                    self.emit_symbol_address(context.symbol_static[key])
+                    return
+                if key in context.external_objects:
+                    self.emit_object_address(context.external_objects[key])
+                    return
+                if self.is_global_object(expression.value, symbol):
+                    self.emit_global_address(expression.value)
+                    return
+                self.error(f"native backend cannot resolve lvalue '{expression.value}'", expression)
+                return
+            vla_size_slot = context.vla_size_names.get(expression.value)
             if vla_size_slot is not None:
-                pointer_slot = context.symbol_slots.get(key, context.slots.get(expression.value))
+                pointer_slot = context.slots.get(expression.value)
                 b.emit(ldr(0, self.frame_reg, pointer_slot))
-                return
-            if key in context.reference_params:
-                b.emit(ldr(0, self.frame_reg, context.symbol_slots[key]))
-                return
-            if key in context.symbol_slots:
-                self.emit_address_offset(0, self.frame_reg, context.symbol_slots[key])
-                return
-            if key in context.symbol_static:
-                self.emit_symbol_address(context.symbol_static[key])
                 return
             if expression.value in context.slots:
                 self.emit_address_offset(0, self.frame_reg, context.slots[expression.value])
@@ -2073,7 +2434,7 @@ class ScalarCompiler:
             return
         if kind == "member":
             base = expression.children[0]
-            base_type = base.extra.get("type") or context.types.get(base.value)
+            base_type = self.expression_type(context, base)
             if expression.extra.get("arrow"):
                 if base_type and base_type.kind == "array":
                     self.emit_lvalue_address(context, base)
@@ -2083,14 +2444,17 @@ class ScalarCompiler:
                     if base_type and base_type.kind == "pointer":
                         base_type = base_type.element
             else:
-                self.emit_lvalue_address(context, base)
+                if base.kind in {"call", "assign", "conditional", "compound_literal"}:
+                    self.emit_expr(context, base)
+                else:
+                    self.emit_lvalue_address(context, base)
             offset, _ = self.field_info(base_type, expression.value)
             if offset:
                 self.emit_address_offset(0, 0, offset)
             return
         if kind == "subscript":
             base, index = expression.children
-            base_type = base.extra.get("type") or context.types.get(base.value)
+            base_type = self.expression_type(context, base)
             base_type = self.resolve_type(base_type)
             if base_type is None:
                 self.error("native subscript has no base type", expression)
@@ -2149,6 +2513,15 @@ class ScalarCompiler:
 
     def emit_store_type(self, typ: Type | None) -> None:
         typ = self.resolve_type(typ)
+        b = self.builder
+        if typ is not None and typ.kind == "bool":
+            # C's _Bool conversion tests the whole value for nonzero; it does
+            # not truncate it to the low byte before storing.
+            b.emit(mov_reg(2, 0))  # preserve the destination address
+            b.emit(mov_reg(0, 1))
+            self.normalize_integer(typ)
+            b.emit(mov_reg(1, 0))
+            b.emit(mov_reg(0, 2))
         size = self.type_size(typ)
         if size == 8:
             self.builder.emit(str_reg(1, 0))
@@ -2300,7 +2673,7 @@ class ScalarCompiler:
             value = self.native_float(expression.children[0])
             if value is None:
                 return None
-            target = self.resolve_type(expression.value)
+            target = self.resolve_type(expression.extra.get("resolved_type", expression.value))
             if self.is_float_type(target):
                 try:
                     return struct.unpack("<f", struct.pack("<f", value))[0]
@@ -2333,8 +2706,8 @@ class ScalarCompiler:
         if kind == "alignof":
             return self.type_alignment(expression.children[0].extra.get("type"))
         if kind == "offsetof":
-            offset, _ = self.field_info(expression.extra["type_name"],
-                                        expression.extra["member"])
+            offset, _ = self.field_info(expression.extra.get("resolved_type_name", expression.extra["type_name"]),
+                                        expression.extra.get("member_path", expression.extra["member"]))
             return offset
         if kind == "name":
             symbol = expression.extra.get("symbol")
@@ -2415,9 +2788,15 @@ class ScalarCompiler:
             b.emit(fmov_d_from_x(0, 0))
             b.emit(fcvt_s_from_d(0, 0))
         elif self.is_integer_type(source_type):
+            self.normalize_integer(source_type)
             if self.type_size(source_type) > 4:
-                b.emit(scvtf_d_from_x(0, 0))
+                if source_type.signed is False:
+                    b.emit(ucvtf_d_from_x(0, 0))
+                else:
+                    b.emit(scvtf_d_from_x(0, 0))
                 b.emit(fcvt_s_from_d(0, 0))
+            elif source_type.signed is False:
+                b.emit(ucvtf_s_from_w(0, 0))
             else:
                 b.emit(scvtf_s_from_w(0, 0))
         b.emit(fmov_w_from_s(0, 0))
@@ -2431,7 +2810,11 @@ class ScalarCompiler:
             b.emit(fmov_s_from_w(0, 0))
             b.emit(fcvt_d_from_s(0, 0))
         elif self.is_integer_type(source_type):
-            b.emit(scvtf_d_from_x(0, 0))
+            self.normalize_integer(source_type)
+            if source_type.signed is False:
+                b.emit(ucvtf_d_from_x(0, 0))
+            else:
+                b.emit(scvtf_d_from_x(0, 0))
         b.emit(fmov_x_from_d(0, 0))
 
     def emit_from_double(self, target_type: Type | None, source_type: Type | None) -> None:
@@ -2452,13 +2835,24 @@ class ScalarCompiler:
                 b.emit(fcvt_d_from_s(0, 0))
             else:
                 b.emit(fmov_d_from_x(0, 0))
-            b.emit(fcvtzs_x_from_d(0, 0))
+            unsigned = target_type is not None and (
+                target_type.signed is False or target_type.kind in {"pointer", "array"})
+            if unsigned:
+                b.emit(fcvtzu_x_from_d(0, 0))
+            else:
+                b.emit(fcvtzs_x_from_d(0, 0))
+            if self.is_integer_type(target_type):
+                self.normalize_integer(target_type)
+
+    def is_int128_type(self, typ: Type | None) -> bool:
+        typ = self.resolve_type(typ)
+        return typ is not None and typ.kind == "struct" and typ.name == "__int128"
 
     def is_integer_type(self, typ: Type | None) -> bool:
         typ = self.resolve_type(typ)
-        return typ is not None and typ.kind in {
+        return typ is not None and (typ.kind in {
             "bool", "char", "short", "int", "long", "long_long", "enum",
-        }
+        } or self.is_int128_type(typ))
 
     def normalize_integer(self, typ: Type | None) -> None:
         """Apply the value semantics of an integer result in x0.
@@ -2554,8 +2948,13 @@ class ScalarCompiler:
         if op in {"==", "!=", "<", "<=", ">", ">="}:
             conditions = {"==": 0, "!=": 1, "<": 11, "<=": 13, ">": 12, ">=": 10}
             true_label = b.new_label("float_compare_true")
+            ordered_label = b.new_label("float_compare_ordered")
             end = b.new_label("float_compare_end")
             b.emit(fp_register(0x1E202000, 0, 1, 0))
+            b.branch("cond", ordered_label, condition=7)  # VC
+            b.emit_many(load_immediate(0, 1 if op == "!=" else 0))
+            b.branch("b", end)
+            b.label(ordered_label)
             b.branch("cond", true_label, condition=conditions[op])
             b.emit_many(load_immediate(0, 0))
             b.branch("b", end)
@@ -2595,8 +2994,15 @@ class ScalarCompiler:
         if op in {"==", "!=", "<", "<=", ">", ">="}:
             conditions = {"==": 0, "!=": 1, "<": 11, "<=": 13, ">": 12, ">=": 10}
             true_label = b.new_label("double_compare_true")
+            ordered_label = b.new_label("double_compare_ordered")
             end = b.new_label("double_compare_end")
             b.emit(fp_register(0x1E602000, 0, 1, 0))
+            # FCMP sets V for an unordered comparison.  C's ordered
+            # relational operators are false for NaN, while != is true.
+            b.branch("cond", ordered_label, condition=7)  # VC
+            b.emit_many(load_immediate(0, 1 if op == "!=" else 0))
+            b.branch("b", end)
+            b.label(ordered_label)
             b.branch("cond", true_label, condition=conditions[op])
             b.emit_many(load_immediate(0, 0))
             b.branch("b", end)
@@ -2627,6 +3033,37 @@ class ScalarCompiler:
             self.builder.address("got_load", symbol.name, rd=0, rn=0)
         else:
             self.emit_symbol_address(symbol)
+
+    def emit_object_address(self, symbol: ObjectSymbol) -> None:
+        if symbol.undefined:
+            self.builder.address("got_adrp", symbol.name, rd=0)
+            self.builder.address("got_load", symbol.name, rd=0, rn=0)
+        else:
+            self.emit_symbol_address(symbol)
+
+    def is_global_object(self, name: str, symbol) -> bool:
+        if symbol is None:
+            return name in self.global_symbols
+        return (self.checker is not None and
+                self.checker.scopes[0].get(name) is symbol and
+                name in self.global_symbols)
+
+    def is_global_symbol(self, name: str, symbol) -> bool:
+        return (symbol is not None and self.checker is not None and
+                self.checker.scopes[0].get(name) is symbol)
+
+    def expression_type(self, context: FunctionContext, expression: Expr) -> Type | None:
+        symbol = expression.extra.get("symbol")
+        key = id(symbol) if symbol is not None else None
+        if key in context.symbol_types:
+            return context.symbol_types[key]
+        if expression.extra.get("type") is not None:
+            return expression.extra["type"]
+        if symbol is not None:
+            return symbol.type
+        if expression.kind == "name":
+            return context.types.get(expression.value) or self.global_types.get(expression.value)
+        return None
 
     def decode_string(self, expression: Expr) -> bytes:
         text = expression.value
@@ -2683,9 +3120,56 @@ class ScalarCompiler:
             self.string_symbols[key] = symbol
         return self.string_symbols[key]
 
+    def emit_compound_literal_address(self, context: FunctionContext, expression: Expr) -> None:
+        typ = self.resolve_type(expression.extra.get("resolved_type", expression.value))
+        size = self.type_size(typ)
+        count = max(1, (size + 7) // 8)
+        slot = context.alloc_temp(count)
+        if context.literal_blocks:
+            context.literal_blocks[-1].append(count)
+        destination = context.alloc_temp()
+        self.emit_address_offset(0, self.frame_reg, slot)
+        self.builder.emit(str_reg(0, self.frame_reg, destination))
+        initializer = expression.extra.get("initializer")
+        if initializer is None or (not initializer.children and initializer.value is None):
+            self.emit_zero_memory(context, destination, size)
+            context.release_temp()
+        else:
+            self.emit_initializer_child(context, typ, initializer, destination, 0)
+        self.emit_address_offset(0, self.frame_reg, slot)
+
     def emit_expr(self, context: FunctionContext, expression: Expr) -> None:
         kind = expression.kind
         b = self.builder
+        if kind == "tmp_value":
+            b.emit(ldr(0, self.frame_reg, expression.extra["address_temp"]))
+            typ = self.resolve_type(expression.extra.get("type"))
+            if typ is not None and typ.kind in {"struct", "union", "array"}:
+                return
+            self.emit_load_type(typ)
+            return
+        if kind == "stmt_expr":
+            context.vla_blocks.append([])
+            context.literal_blocks.append([])
+            for index, child in enumerate(expression.children):
+                if isinstance(child, Declaration):
+                    self.emit_declaration(context, child)
+                elif index == len(expression.children) - 1 and child.kind == "expr":
+                    self.emit_expr(context, child.children[0])
+                else:
+                    self.emit_statement(context, child)
+            size_slots = context.vla_blocks.pop()
+            self.emit_vla_cleanup(context, size_slots)
+            literal_count = context.literal_blocks.pop()
+            if literal_count:
+                context.release_temp(sum(literal_count))
+            return
+        if kind == "compound_literal":
+            self.emit_compound_literal_address(context, expression)
+            typ = self.resolve_type(expression.extra.get("resolved_type", expression.value))
+            if typ is None or typ.kind not in {"struct", "union", "array"}:
+                self.emit_load_type(typ)
+            return
         if kind == "string":
             self.emit_symbol_address(self.emit_string(expression))
             return
@@ -2720,24 +3204,50 @@ class ScalarCompiler:
             b.emit_many(load_immediate(0, value))
             return
         if kind == "name":
+            if expression.value in {"__func__", "__FUNCTION__"}:
+                string = Expr("string", f'"{context.function.name}"')
+                self.emit_symbol_address(self.emit_string(string))
+                return
             symbol = expression.extra.get("symbol")
+            if symbol is not None and symbol.kind == "function":
+                self.emit_function_address(expression.value)
+                return
+            if symbol is not None and symbol.kind == "enum_constant" and symbol.value is not None:
+                b.emit_many(load_immediate(0, symbol.value))
+                return
             key = id(symbol) if symbol is not None else None
-            typ = context.symbol_types.get(key) or context.types.get(expression.value) or self.global_types.get(expression.value)
+            typ = self.expression_type(context, expression)
             resolved = self.resolve_type(typ)
             if resolved is not None and resolved.kind in {"struct", "union", "array"}:
                 self.emit_lvalue_address(context, expression)
                 return
-            if (key in context.symbol_slots or key in context.symbol_static or
-                    expression.value in context.slots or expression.value in context.static_symbols):
+            if symbol is not None:
+                if (key in context.symbol_slots or key in context.symbol_static or
+                        key in context.external_objects):
+                    self.emit_lvalue_address(context, expression)
+                    self.emit_load_type(typ)
+                    return
+                if self.is_global_object(expression.value, symbol):
+                    self.emit_global_address(expression.value)
+                    self.emit_load_type(typ)
+                    return
+                if self.is_global_symbol(expression.value, symbol) and expression.value in self.integer_constants:
+                    b.emit_many(load_immediate(0, self.integer_constants[expression.value]))
+                    return
+                if self.is_global_symbol(expression.value, symbol) and expression.value in self.double_constants:
+                    bits = struct.unpack("<Q", struct.pack("<d", self.double_constants[expression.value]))[0]
+                    b.emit_many(load_immediate(0, bits))
+                    return
+                self.error(f"native backend cannot resolve variable '{expression.value}'", expression)
+                return
+            if (expression.value in context.slots or
+                    expression.value in context.static_symbols):
                 self.emit_lvalue_address(context, expression)
                 self.emit_load_type(typ)
                 return
             if expression.value in self.global_symbols:
                 self.emit_global_address(expression.value)
                 self.emit_load_type(typ)
-                return
-            if symbol is not None and symbol.kind == "enum_constant" and symbol.value is not None:
-                b.emit_many(load_immediate(0, symbol.value))
                 return
             if expression.value in self.integer_constants:
                 b.emit_many(load_immediate(0, self.integer_constants[expression.value]))
@@ -2769,8 +3279,40 @@ class ScalarCompiler:
             self.emit_load_type(typ)
             return
         if kind == "cast":
-            target_type = self.resolve_type(expression.value)
+            target_type = self.resolve_type(expression.extra.get("resolved_type", expression.value))
             source_type = self.resolve_type(expression.children[0].extra.get("type"))
+            if self.is_int128_type(target_type):
+                if self.is_int128_type(source_type):
+                    self.emit_expr(context, expression.children[0])
+                    return
+                self.emit_expr(context, expression.children[0])
+                if self.is_floating_type(source_type):
+                    integer_type = Type("long_long", signed=source_type.signed is not False)
+                    self.emit_from_double(integer_type, source_type)
+                    signed = integer_type.signed is not False
+                else:
+                    signed = source_type is not None and source_type.signed is not False and source_type.kind not in {"pointer", "array"}
+                temporary = context.alloc_temp(2)
+                b.emit(str_reg(0, self.frame_reg, temporary))
+                if signed:
+                    b.emit_many(load_immediate(1, 63))
+                    b.emit(asrv(1, 0, 1))
+                else:
+                    b.emit_many(load_immediate(1, 0))
+                b.emit(str_reg(1, self.frame_reg, temporary + 8))
+                self.emit_address_offset(0, self.frame_reg, temporary)
+                context.release_temp(2)
+                return
+            if self.is_int128_type(source_type):
+                self.emit_expr(context, expression.children[0])
+                b.emit(ldr(0, 0))  # low limb is the modulo-2^64 conversion
+                if self.is_double_type(target_type):
+                    self.emit_to_double(Type("long_long", signed=source_type.signed is not False))
+                elif self.is_float_type(target_type):
+                    self.emit_to_float(Type("long_long", signed=source_type.signed is not False))
+                else:
+                    self.normalize_integer(target_type)
+                return
             self.emit_expr(context, expression.children[0])
             if self.is_double_type(target_type) and not self.is_double_type(source_type):
                 self.emit_to_double(source_type)
@@ -2782,7 +3324,7 @@ class ScalarCompiler:
                 self.normalize_integer(target_type)
             return
         if kind == "offsetof":
-            offset, _ = self.field_info(expression.extra["type_name"], expression.extra["member"])
+            offset, _ = self.field_info(expression.extra.get("resolved_type_name", expression.extra["type_name"]), expression.extra.get("member_path", expression.extra["member"]))
             b.emit_many(load_immediate(0, offset))
             return
         if kind == "types_compatible":
@@ -2796,6 +3338,8 @@ class ScalarCompiler:
             return
         if kind in {"alignof", "alignof_type"}:
             typ = expression.value if kind == "alignof_type" else expression.children[0].extra.get("type")
+            if kind == "alignof_type":
+                typ = expression.extra.get("resolved_type", typ)
             b.emit_many(load_immediate(0, self.type_alignment(typ)))
             return
         if kind == "sizeof":
@@ -2817,10 +3361,10 @@ class ScalarCompiler:
                     b.emit_many(load_immediate(0, self.type_size(typ)))
             return
         if kind == "sizeof_type":
-            if self.is_vla_type(expression.value):
-                self.emit_vla_size(context, expression.value)
+            if self.is_vla_type(expression.extra.get("resolved_type", expression.value)):
+                self.emit_vla_size(context, expression.extra.get("resolved_type", expression.value))
             else:
-                b.emit_many(load_immediate(0, self.type_size(expression.value)))
+                b.emit_many(load_immediate(0, self.type_size(expression.extra.get("resolved_type", expression.value))))
             return
         if kind == "unary":
             self.emit_unary(context, expression)
@@ -2837,15 +3381,27 @@ class ScalarCompiler:
         if kind == "conditional":
             otherwise = b.new_label("conditional_else")
             end = b.new_label("conditional_end")
-            self.emit_expr(context, expression.children[0])
+            result_type = self.resolve_type(expression.extra.get("type"))
+            self.emit_truth(context, expression.children[0])
             b.branch("cbz", otherwise, register=0)
-            self.emit_expr(context, expression.children[1])
-            b.branch("b", end)
-            b.label(otherwise)
-            self.emit_expr(context, expression.children[2])
+            for branch in (expression.children[1], expression.children[2]):
+                self.emit_expr(context, branch)
+                branch_type = self.resolve_type(branch.extra.get("type"))
+                if self.is_double_type(result_type) and not self.is_double_type(branch_type):
+                    self.emit_to_double(branch_type)
+                elif self.is_float_type(result_type) and not self.is_float_type(branch_type):
+                    self.emit_to_float(branch_type)
+                elif not self.is_floating_type(result_type) and self.is_floating_type(branch_type):
+                    self.emit_from_double(result_type, branch_type)
+                if branch is expression.children[1]:
+                    b.branch("b", end)
+                    b.label(otherwise)
             b.label(end)
             return
         if kind == "call":
+            if expression.children[0].kind == "name" and expression.children[0].value == "__builtin_expect":
+                self.emit_expr(context, expression.children[1])
+                return
             if expression.children[0].kind == "name" and expression.children[0].value in {
                     "__builtin_va_start", "__builtin_va_end", "__builtin_va_copy"}:
                 self.emit_va_builtin(context, expression)
@@ -2864,8 +3420,37 @@ class ScalarCompiler:
         if op in {"++", "--"}:
             self.emit_inc_dec(context, child, 1 if op == "++" else -1, True)
             return
+        if self.is_int128_type(child.extra.get("type")) and op in {"-", "~", "!"}:
+            child_type = self.resolve_type(child.extra.get("type"))
+            zero = Expr("constant", "0", extra={"type": Type("int")},
+                        line=expression.line, column=expression.column)
+            zero_cast = Expr("cast", child_type, [zero],
+                             extra={"resolved_type": child_type, "type": child_type},
+                             line=expression.line, column=expression.column)
+            if op == "!":
+                comparison = Expr("binary", "==", [child, zero_cast],
+                                  extra={"type": Type("int"), "comparison_type": child_type},
+                                  line=expression.line, column=expression.column)
+                self.emit_binary(context, comparison)
+                return
+            negative = Expr("binary", "-", [zero_cast, child],
+                            extra=dict(expression.extra),
+                            line=expression.line, column=expression.column)
+            if op == "-":
+                self.emit_binary(context, negative)
+                return
+            one = Expr("constant", "1", extra={"type": Type("int")},
+                       line=expression.line, column=expression.column)
+            one_cast = Expr("cast", child_type, [one],
+                            extra={"resolved_type": child_type, "type": child_type},
+                            line=expression.line, column=expression.column)
+            complement = Expr("binary", "-", [negative, one_cast],
+                              extra=dict(expression.extra),
+                              line=expression.line, column=expression.column)
+            self.emit_binary(context, complement)
+            return
         if op == "&":
-            if child.kind in {"name", "member", "subscript", "unary"}:
+            if child.kind in {"name", "member", "subscript", "unary", "compound_literal"}:
                 self.emit_lvalue_address(context, child)
                 return
             self.error("native backend cannot take this address", expression)
@@ -2917,8 +3502,122 @@ class ScalarCompiler:
             return
         self.error(f"native backend does not yet support unary '{op}'", expression)
 
+    def emit_int128_inc_dec(self, context: FunctionContext, expression: Expr, delta: int, prefix: bool) -> None:
+        b = self.builder
+        address_temp = context.alloc_temp()
+        old_data = context.alloc_temp(2)
+        self.emit_lvalue_address(context, expression)
+        b.emit(str_reg(0, self.frame_reg, address_temp))
+        b.emit(ldr(2, self.frame_reg, address_temp))
+        if not prefix:
+            b.emit(ldr(3, 2))
+            b.emit(str_reg(3, self.frame_reg, old_data))
+            b.emit(ldr(3, 2, 8))
+            b.emit(str_reg(3, self.frame_reg, old_data + 8))
+        b.emit(ldr(0, 2))
+        b.emit(ldr(1, 2, 8))
+        if delta > 0:
+            b.emit(add_imm(0, 0, 1))
+            no_carry = b.new_label("int128_inc_no_carry")
+            b.branch("cbnz", no_carry, register=0)
+            b.emit(add_imm(1, 1, 1))
+            b.label(no_carry)
+        else:
+            nonzero = b.new_label("int128_dec_nonzero")
+            b.branch("cbnz", nonzero, register=0)
+            b.emit(sub_imm(1, 1, 1))
+            b.label(nonzero)
+            b.emit(sub_imm(0, 0, 1))
+        b.emit(str_reg(0, 2))
+        b.emit(str_reg(1, 2, 8))
+        if prefix:
+            b.emit(ldr(0, self.frame_reg, address_temp))
+        else:
+            self.emit_address_offset(0, self.frame_reg, old_data)
+        context.release_temp(3)
+
+    def emit_bitfield_inc_dec(self, context: FunctionContext, expression: Expr,
+                              info, delta: int, prefix: bool) -> None:
+        """Increment one bitfield without modifying its storage-unit neighbors."""
+        b = self.builder
+        address_temp = context.alloc_temp()
+        old_temp = context.alloc_temp()
+        value_temp = context.alloc_temp()
+        value_data_temp = context.alloc_temp()
+
+        # Evaluate the member address once.  In particular, r->nchar++ must
+        # not turn into an increment of the whole containing uint32_t.
+        self.emit_lvalue_address(context, expression)
+        b.emit(str_reg(0, self.frame_reg, address_temp))
+        b.emit(ldr(0, self.frame_reg, address_temp))
+        self.emit_bitfield_load(info)
+        b.emit(str_reg(0, self.frame_reg, old_temp))
+
+        b.emit(ldr(0, self.frame_reg, old_temp))
+        if delta > 0:
+            b.emit(add_imm(0, 0, delta))
+        else:
+            b.emit(sub_imm(0, 0, -delta))
+        b.emit(str_reg(0, self.frame_reg, value_data_temp))
+        self.emit_address_offset(0, self.frame_reg, value_data_temp)
+        b.emit(str_reg(0, self.frame_reg, value_temp))
+
+        target = Expr("tmp_lvalue", extra={
+            "address_temp": address_temp,
+            "type": expression.extra.get("type"),
+        }, line=expression.line, column=expression.column)
+        value = Expr("tmp_value", extra={
+            "address_temp": value_temp,
+            "type": info[3],
+        }, line=expression.line, column=expression.column)
+        self.emit_bitfield_store(context, target, value, info,
+                                 address_temp=address_temp)
+        if not prefix:
+            b.emit(ldr(0, self.frame_reg, old_temp))
+        context.release_temp()
+        context.release_temp()
+        context.release_temp()
+        context.release_temp()
+
     def emit_inc_dec(self, context: FunctionContext, expression: Expr, delta: int, prefix: bool) -> None:
-        if self.is_double_type(expression.extra.get("type")):
+        bitfield = self.member_bitfield_info(expression, context)
+        if bitfield is not None:
+            self.emit_bitfield_inc_dec(context, expression, bitfield, delta, prefix)
+            return
+        typ = self.resolve_type(expression.extra.get("type"))
+        if self.is_int128_type(typ):
+            self.emit_int128_inc_dec(context, expression, delta, prefix)
+            return
+        if typ is not None and typ.kind in {"double", "float"}:
+            b = self.builder
+            temporary = context.alloc_temp(2)
+            self.emit_lvalue_address(context, expression)
+            b.emit(str_reg(0, self.frame_reg, temporary))
+            self.emit_load_type(typ)
+            if not prefix:
+                b.emit(str_reg(0, self.frame_reg, temporary + 8))
+            if typ.kind == "double":
+                b.emit(fmov_d_from_x(1, 0))
+                b.emit_many(load_immediate(0, 0x3FF0000000000000))
+                b.emit(fmov_d_from_x(0, 0))
+                b.emit(fp_register(0x1E602800 if delta > 0 else 0x1E603800, 0, 1, 0))
+                b.emit(fmov_x_from_d(0, 0))
+            else:
+                b.emit(fmov_s_from_w(1, 0))
+                b.emit_many(load_immediate(0, 0x3F800000))
+                b.emit(fmov_s_from_w(0, 0))
+                b.emit(fp_register(0x1E202800 if delta > 0 else 0x1E203800, 0, 1, 0))
+                b.emit(fmov_w_from_s(0, 0))
+            b.emit(mov_reg(1, 0))
+            b.emit(ldr(0, self.frame_reg, temporary))
+            self.emit_store_type(typ)
+            if prefix:
+                b.emit(mov_reg(0, 1))
+            else:
+                b.emit(ldr(0, self.frame_reg, temporary + 8))
+            context.release_temp(2)
+            return
+        if self.is_double_type(typ):
             self.error("native backend does not yet support floating increment/decrement", expression)
         b = self.builder
         temporary = context.alloc_temp(2)
@@ -2953,6 +3652,28 @@ class ScalarCompiler:
             b.emit(ldr(0, self.frame_reg, temporary + 8))
         context.release_temp(2)
 
+    def emit_small_aggregate_argument(self, context: FunctionContext, typ: Type,
+                                      destination: int, storage_size: int) -> None:
+        """Copy an aggregate value into its aligned outgoing argument slots."""
+        b = self.builder
+        size = self.type_size(typ)
+        # Padding in the final eightbyte is unspecified by the ABI.  Zeroing
+        # the whole temporary area keeps partial-register copies deterministic.
+        b.emit_many(load_immediate(2, 0))
+        for chunk in range(0, storage_size, 8):
+            b.emit(str_reg(2, self.frame_reg, destination + chunk))
+        b.emit(mov_reg(1, 0))  # aggregate expressions produce an address in x0
+        full_chunks = size // 8
+        for chunk in range(full_chunks):
+            b.emit(ldr(2, 1, chunk * 8))
+            b.emit(str_reg(2, self.frame_reg, destination + chunk * 8))
+        tail = size - full_chunks * 8
+        if tail:
+            self.emit_address_offset(3, self.frame_reg, destination + full_chunks * 8)
+            for byte in range(tail):
+                b.emit(0x39400000 | ((full_chunks * 8 + byte) << 10) | (1 << 5) | 2)
+                b.emit(0x39000000 | (byte << 10) | (3 << 5) | 2)
+
     def emit_aggregate_copy(self, context: FunctionContext, typ: Type, destination: int, source: int) -> None:
         b = self.builder
         b.emit(ldr(1, self.frame_reg, destination))
@@ -2973,19 +3694,43 @@ class ScalarCompiler:
         target, value = expression.children
         op = expression.value
         b = self.builder
-        if op != "=":
+        if op != "=" and self.member_bitfield_info(target, context) is not None:
             binary = Expr("binary", op[:-1], [target, value],
                           extra=dict(expression.extra), line=expression.line, column=expression.column)
             assignment = Expr("assign", "=", [target, binary],
                               extra=dict(expression.extra), line=expression.line, column=expression.column)
             self.emit_assignment(context, assignment)
             return
-        target_type = self.resolve_type(target.extra.get("type") or context.types.get(target.value) or self.global_types.get(target.value))
+        if op != "=":
+            # targets such as *p++ have exactly one side effect.
+            address_temp = context.alloc_temp()
+            self.emit_lvalue_address(context, target)
+            b.emit(str_reg(0, self.frame_reg, address_temp))
+            target_type = self.expression_type(context, target)
+            target_ref = Expr("tmp_lvalue", extra={"address_temp": address_temp, "type": target_type},
+                              line=target.line, column=target.column)
+            value_ref = Expr("tmp_value", extra={"address_temp": address_temp, "type": target_type},
+                             line=target.line, column=target.column)
+            binary = Expr("binary", op[:-1], [value_ref, value],
+                          extra=dict(expression.extra),
+                          line=expression.line, column=expression.column)
+            assignment = Expr("assign", "=", [target_ref, binary],
+                              extra=dict(expression.extra),
+                              line=expression.line, column=expression.column)
+            self.emit_assignment(context, assignment)
+            context.release_temp()
+            return
+        target_type = self.resolve_type(self.expression_type(context, target))
         if target_type is not None and target_type.kind in {"struct", "union"}:
-            if value.kind not in {"name", "member", "subscript", "unary", "call", "conditional"}:
+            if not self.is_int128_type(target_type) and value.kind not in {"name", "member", "subscript", "unary", "call", "conditional", "assign", "compound_literal", "binary", "cast"}:
                 self.error("native backend currently copies aggregates from an lvalue only", expression)
             temporary = context.alloc_temp(2)
-            self.emit_expr(context, value)
+            value_expression = value
+            if self.is_int128_type(target_type) and not self.is_int128_type(value.extra.get("type")):
+                value_expression = Expr("cast", target_type, [value],
+                                        extra={"resolved_type": target_type, "type": target_type},
+                                        line=value.line, column=value.column)
+            self.emit_expr(context, value_expression)
             b.emit(str_reg(0, self.frame_reg, temporary + 8))
             self.emit_lvalue_address(context, target)
             b.emit(str_reg(0, self.frame_reg, temporary))
@@ -2998,6 +3743,8 @@ class ScalarCompiler:
             return
         temporary = context.alloc_temp()
         self.emit_expr(context, value)
+        if self.is_int128_type(value.extra.get("type")) and not self.is_int128_type(target_type):
+            b.emit(ldr(0, 0))  # implicit conversion uses the low limb
         if self.is_double_type(target_type):
             self.emit_to_double(value.extra.get("type"))
         else:
@@ -3005,17 +3752,332 @@ class ScalarCompiler:
         b.emit(str_reg(0, self.frame_reg, temporary))
         self.emit_lvalue_address(context, target)
         b.emit(ldr(1, self.frame_reg, temporary))
-        target_type = target.extra.get("type") or context.types.get(target.value) or self.global_types.get(target.value)
+        target_type = self.expression_type(context, target)
         self.emit_store_type(target_type)
         b.emit(mov_reg(0, 1))
         self.normalize_integer(target_type)
         context.release_temp()
         return
 
+    def emit_int128_operand(self, context: FunctionContext, expression: Expr, destination: int) -> None:
+        """Materialize an integer or __int128 operand as two 64-bit limbs."""
+        b = self.builder
+        typ = self.resolve_type(expression.extra.get("type"))
+        if self.is_int128_type(typ):
+            # Aggregate expressions produce an address in x0.
+            self.emit_expr(context, expression)
+            b.emit(ldr(2, 0))
+            b.emit(str_reg(2, self.frame_reg, destination))
+            b.emit(ldr(2, 0, 8))
+            b.emit(str_reg(2, self.frame_reg, destination + 8))
+            return
+        self.emit_expr(context, expression)
+        if self.is_floating_type(typ):
+            integer_type = Type("long_long", signed=typ.signed is not False)
+            self.emit_from_double(integer_type, typ)
+            signed = integer_type.signed is not False
+        else:
+            signed = typ is not None and typ.signed is not False and typ.kind not in {"pointer", "array"}
+        b.emit(str_reg(0, self.frame_reg, destination))
+        if signed:
+            b.emit_many(load_immediate(1, 63))
+            b.emit(asrv(1, 0, 1))
+        else:
+            b.emit_many(load_immediate(1, 0))
+        b.emit(str_reg(1, self.frame_reg, destination + 8))
+
+    def emit_int128_binary(self, context: FunctionContext, expression: Expr) -> None:
+        """Evaluate a 128-bit value in frame storage and return its address."""
+        b = self.builder
+        left, right = expression.children
+        left_data = context.alloc_temp(2)
+        right_data = context.alloc_temp(2)
+        result_data = context.alloc_temp(2)
+        self.emit_int128_operand(context, left, left_data)
+        self.emit_int128_operand(context, right, right_data)
+        b.emit(ldr(0, self.frame_reg, left_data))
+        b.emit(ldr(1, self.frame_reg, left_data + 8))
+        b.emit(ldr(2, self.frame_reg, right_data))
+        b.emit(ldr(3, self.frame_reg, right_data + 8))
+        op = expression.value
+        if op in {"+", "-"}:
+            carry_done = b.new_label("int128_carry_done")
+            no_carry = b.new_label("int128_no_carry")
+            if op == "+":
+                b.emit(add_reg(4, 0, 2))
+                b.emit(cmp_reg(4, 0))
+            else:
+                b.emit(sub_reg(4, 0, 2))
+                b.emit(cmp_reg(0, 2))
+            # HS means no unsigned carry for addition and no borrow for
+            # subtraction in the comparisons above.
+            b.branch("cond", no_carry, condition=2)
+            b.emit_many(load_immediate(6, 1))
+            b.branch("b", carry_done)
+            b.label(no_carry)
+            b.emit_many(load_immediate(6, 0))
+            b.label(carry_done)
+            if op == "+":
+                b.emit(add_reg(1, 1, 3))
+                b.emit(add_reg(1, 1, 6))
+            else:
+                b.emit(sub_reg(1, 1, 3))
+                b.emit(sub_reg(1, 1, 6))
+            b.emit(mov_reg(0, 4))
+        elif op == "*":
+            # Modulo 2^128, only the low half of the two cross products and
+            # the high half of the low 64x64 product contribute to the result.
+            b.emit(mul_reg(4, 0, 2))
+            b.emit(umulh(5, 0, 2))
+            b.emit(mul_reg(6, 0, 3))
+            b.emit(mul_reg(7, 1, 2))
+            b.emit(add_reg(1, 5, 6))
+            b.emit(add_reg(1, 1, 7))
+            b.emit(mov_reg(0, 4))
+        elif op in {"&", "|", "^"}:
+            operation = {"&": and_reg, "|": or_reg, "^": eor_reg}[op]
+            b.emit(operation(0, 0, 2))
+            b.emit(operation(1, 1, 3))
+        elif op in {"<<", ">>"}:
+            unsigned = self.resolve_type(expression.extra.get("type")).signed is False
+            loop = b.new_label("int128_shift_loop")
+            done = b.new_label("int128_shift_done")
+            b.label(loop)
+            b.branch("cbz", done, register=2)
+            b.emit_many(load_immediate(3, 1))
+            if op == "<<":
+                b.emit(lslv(4, 0, 3))       # new low limb
+                b.emit_many(load_immediate(5, 63))
+                b.emit(lsrv(6, 0, 5))       # old low limb's top bit
+                b.emit(lslv(7, 1, 3))       # high limb shifted left
+                b.emit(or_reg(7, 7, 6))
+                b.emit(mov_reg(0, 4))
+                b.emit(mov_reg(1, 7))
+            else:
+                if unsigned:
+                    b.emit(lsrv(4, 1, 3))
+                else:
+                    b.emit(asrv(4, 1, 3))
+                b.emit_many(load_immediate(5, 63))
+                b.emit(lslv(6, 1, 5))
+                b.emit(lsrv(7, 0, 3))
+                b.emit(or_reg(7, 7, 6))
+                b.emit(mov_reg(0, 7))
+                b.emit(mov_reg(1, 4))
+            b.emit(sub_imm(2, 2, 1))
+            b.branch("b", loop)
+            b.label(done)
+        else:
+            self.error(f"native backend does not yet support 128-bit operator '{op}'", expression)
+        b.emit(str_reg(0, self.frame_reg, result_data))
+        b.emit(str_reg(1, self.frame_reg, result_data + 8))
+        self.emit_address_offset(0, self.frame_reg, result_data)
+        context.release_temp(6)
+
+    def emit_int128_negate_memory(self, context: FunctionContext, slot: int) -> None:
+        b = self.builder
+        borrow_zero = b.new_label("int128_borrow_zero")
+        borrow_done = b.new_label("int128_borrow_done")
+        b.emit(ldr(0, self.frame_reg, slot))
+        b.emit(ldr(1, self.frame_reg, slot + 8))
+        b.emit(sub_reg(2, XZR, 0))
+        b.branch("cbz", borrow_zero, register=0)
+        b.emit_many(load_immediate(3, 1))
+        b.branch("b", borrow_done)
+        b.label(borrow_zero)
+        b.emit_many(load_immediate(3, 0))
+        b.label(borrow_done)
+        b.emit(sub_reg(1, XZR, 1))
+        b.emit(sub_reg(1, 1, 3))
+        b.emit(str_reg(2, self.frame_reg, slot))
+        b.emit(str_reg(1, self.frame_reg, slot + 8))
+
+    def emit_int128_divmod(self, context: FunctionContext, expression: Expr) -> None:
+        """Signed truncation and remainder via unsigned 128-bit long division."""
+        b = self.builder
+        left, right = expression.children
+        left_data = context.alloc_temp(2)
+        right_data = context.alloc_temp(2)
+        result_data = context.alloc_temp(2)
+        left_negative = context.alloc_temp()
+        right_negative = context.alloc_temp()
+        self.emit_int128_operand(context, left, left_data)
+        self.emit_int128_operand(context, right, right_data)
+        result_type = self.resolve_type(expression.extra.get("type"))
+        signed = result_type is not None and result_type.signed is not False
+        if signed:
+            b.emit_many(load_immediate(1, 63))
+            b.emit(ldr(0, self.frame_reg, left_data + 8))
+            b.emit(lsrv(0, 0, 1))
+            b.emit(str_reg(0, self.frame_reg, left_negative))
+            b.emit(ldr(0, self.frame_reg, right_data + 8))
+            b.emit(lsrv(0, 0, 1))
+            b.emit(str_reg(0, self.frame_reg, right_negative))
+        for data, negative in ((left_data, left_negative), (right_data, right_negative)):
+            if signed:
+                skip = b.new_label("int128_magnitude_done")
+                b.emit(ldr(0, self.frame_reg, negative))
+                b.branch("cbz", skip, register=0)
+                self.emit_int128_negate_memory(context, data)
+                b.label(skip)
+        # x0/x1 remainder, x2/x3 quotient, x6/x7 dividend work,
+        # x8/x9 divisor, x4 remaining input bits.
+        for register in (0, 1, 2, 3):
+            b.emit_many(load_immediate(register, 0))
+        b.emit(ldr(6, self.frame_reg, left_data))
+        b.emit(ldr(7, self.frame_reg, left_data + 8))
+        b.emit(ldr(8, self.frame_reg, right_data))
+        b.emit(ldr(9, self.frame_reg, right_data + 8))
+        b.emit_many(load_immediate(4, 128))
+        b.emit_many(load_immediate(14, 1))
+        b.emit_many(load_immediate(15, 63))
+        loop = b.new_label("int128_div_loop")
+        done = b.new_label("int128_div_done")
+        subtract = b.new_label("int128_div_subtract")
+        no_subtract = b.new_label("int128_div_no_subtract")
+        no_borrow = b.new_label("int128_div_no_borrow")
+        borrow_done = b.new_label("int128_div_borrow_done")
+        quotient_done = b.new_label("int128_div_quotient_done")
+        b.label(loop)
+        b.branch("cbz", done, register=4)
+        # Bring the next dividend bit into the remainder and shift quotient.
+        b.emit(lsrv(12, 7, 15))
+        b.emit(lsrv(10, 6, 15))
+        b.emit(lslv(6, 6, 14))
+        b.emit(lslv(7, 7, 14))
+        b.emit(or_reg(7, 7, 10))
+        b.emit(lsrv(13, 0, 15))
+        b.emit(lslv(0, 0, 14))
+        b.emit(or_reg(0, 0, 12))
+        b.emit(lslv(1, 1, 14))
+        b.emit(or_reg(1, 1, 13))
+        b.emit(cmp_reg(1, 9))
+        b.branch("cond", subtract, condition=8)  # unsigned high >
+        b.branch("cond", no_subtract, condition=1)
+        b.emit(cmp_reg(0, 8))
+        b.branch("cond", subtract, condition=2)  # unsigned low >=
+        b.branch("b", no_subtract)
+        b.label(subtract)
+        b.emit(sub_reg(10, 0, 8))
+        b.emit(cmp_reg(0, 8))
+        b.branch("cond", no_borrow, condition=2)
+        b.emit_many(load_immediate(16, 1))
+        b.branch("b", borrow_done)
+        b.label(no_borrow)
+        b.emit_many(load_immediate(16, 0))
+        b.label(borrow_done)
+        b.emit(sub_reg(1, 1, 9))
+        b.emit(sub_reg(1, 1, 16))
+        b.emit(mov_reg(0, 10))
+        b.emit(lsrv(10, 2, 15))
+        b.emit(lslv(2, 2, 14))
+        b.emit(lslv(3, 3, 14))
+        b.emit(or_reg(3, 3, 10))
+        b.emit(add_imm(2, 2, 1))
+        b.branch("b", quotient_done)
+        b.label(no_subtract)
+        b.emit(lsrv(10, 2, 15))
+        b.emit(lslv(2, 2, 14))
+        b.emit(lslv(3, 3, 14))
+        b.emit(or_reg(3, 3, 10))
+        b.label(quotient_done)
+        b.emit(sub_imm(4, 4, 1))
+        b.branch("b", loop)
+        b.label(done)
+        if expression.value == "/":
+            b.emit(mov_reg(0, 2))
+            b.emit(mov_reg(1, 3))
+        b.emit(str_reg(0, self.frame_reg, result_data))
+        b.emit(str_reg(1, self.frame_reg, result_data + 8))
+        if signed:
+            if expression.value == "/":
+                b.emit(ldr(2, self.frame_reg, left_negative))
+                b.emit(ldr(3, self.frame_reg, right_negative))
+                b.emit(eor_reg(2, 2, 3))
+                sign_register = 2
+            else:
+                b.emit(ldr(0, self.frame_reg, left_negative))
+                sign_register = 0
+            skip_sign = b.new_label("int128_div_sign_done")
+            b.branch("cbz", skip_sign, register=sign_register)
+            self.emit_int128_negate_memory(context, result_data)
+            b.label(skip_sign)
+        self.emit_address_offset(0, self.frame_reg, result_data)
+        context.release_temp(8)
+
+    def emit_int128_compare(self, context: FunctionContext, expression: Expr) -> None:
+        b = self.builder
+        left, right = expression.children
+        left_data = context.alloc_temp(2)
+        right_data = context.alloc_temp(2)
+        self.emit_int128_operand(context, left, left_data)
+        self.emit_int128_operand(context, right, right_data)
+        b.emit(ldr(0, self.frame_reg, left_data))
+        b.emit(ldr(1, self.frame_reg, left_data + 8))
+        b.emit(ldr(2, self.frame_reg, right_data))
+        b.emit(ldr(3, self.frame_reg, right_data + 8))
+        comparison_type = self.resolve_type(expression.extra.get("comparison_type"))
+        unsigned = comparison_type is not None and comparison_type.signed is False
+        if comparison_type is None:
+            unsigned = any(typ is not None and typ.signed is False for typ in
+                           (self.resolve_type(left.extra.get("type")), self.resolve_type(right.extra.get("type"))))
+        less = b.new_label("int128_compare_less")
+        greater = b.new_label("int128_compare_greater")
+        equal = b.new_label("int128_compare_equal")
+        decided = b.new_label("int128_compare_decided")
+        b.emit(cmp_reg(1, 3))
+        if unsigned:
+            b.branch("cond", less, condition=3)   # unsigned low
+            b.branch("cond", greater, condition=8)
+        else:
+            b.branch("cond", less, condition=11)  # signed high
+            b.branch("cond", greater, condition=12)
+        b.emit(cmp_reg(0, 2))
+        b.branch("cond", less, condition=3)       # low limbs are unsigned
+        b.branch("cond", greater, condition=8)
+        b.label(equal)
+        b.emit_many(load_immediate(4, 0))
+        b.branch("b", decided)
+        b.label(less)
+        b.emit_many(load_immediate(4, -1))
+        b.branch("b", decided)
+        b.label(greater)
+        b.emit_many(load_immediate(4, 1))
+        b.label(decided)
+        b.emit_many(load_immediate(5, 0))
+        b.emit(cmp_reg(4, 5))
+        true_label = b.new_label("int128_compare_true")
+        end = b.new_label("int128_compare_end")
+        conditions = {"==": 0, "!=": 1, "<": 11, "<=": 13, ">": 12, ">=": 10}
+        b.branch("cond", true_label, condition=conditions[expression.value])
+        b.emit_many(load_immediate(0, 0))
+        b.branch("b", end)
+        b.label(true_label)
+        b.emit_many(load_immediate(0, 1))
+        b.label(end)
+        context.release_temp(4)
+
     def emit_binary(self, context: FunctionContext, expression: Expr) -> None:
         op = expression.value
         left, right = expression.children
         b = self.builder
+        if op in {"/", "%"} and (
+                self.is_int128_type(expression.extra.get("type")) or
+                self.is_int128_type(left.extra.get("type")) or
+                self.is_int128_type(right.extra.get("type"))):
+            self.emit_int128_divmod(context, expression)
+            return
+        if op in {"==", "!=", "<", "<=", ">", ">="} and (
+                self.is_int128_type(left.extra.get("type")) or
+                self.is_int128_type(right.extra.get("type"))):
+            self.emit_int128_compare(context, expression)
+            return
+        if op in {"+", "-", "*", "&", "|", "^", "<<", ">>"} and (
+                self.is_int128_type(expression.extra.get("type")) or
+                self.is_int128_type(left.extra.get("type")) or
+                self.is_int128_type(right.extra.get("type"))):
+            self.emit_int128_binary(context, expression)
+            return
         if self.is_float_expression(expression) and not self.is_double_expression(expression) and op not in {",", "&&", "||"}:
             self.emit_float_binary(context, expression)
             return
@@ -3030,10 +4092,10 @@ class ScalarCompiler:
             false_label = b.new_label("logical_false")
             true_label = b.new_label("logical_true")
             end = b.new_label("logical_end")
-            self.emit_expr(context, left)
+            self.emit_truth(context, left)
             if op == "&&":
                 b.branch("cbz", false_label, register=0)
-                self.emit_expr(context, right)
+                self.emit_truth(context, right)
                 b.branch("cbz", false_label, register=0)
                 b.emit_many(load_immediate(0, 1))
                 b.branch("b", end)
@@ -3042,7 +4104,7 @@ class ScalarCompiler:
                 b.label(end)
             else:
                 b.branch("cbnz", true_label, register=0)
-                self.emit_expr(context, right)
+                self.emit_truth(context, right)
                 b.branch("cbz", false_label, register=0)
                 b.label(true_label)
                 b.emit_many(load_immediate(0, 1))
@@ -3052,9 +4114,17 @@ class ScalarCompiler:
                 b.label(end)
             return
         temporary = context.alloc_temp()
+        comparison_type = self.resolve_type(expression.extra.get("comparison_type")) if op in {
+            "==", "!=", "<", "<=", ">", ">="} else None
         self.emit_expr(context, left)
+        if comparison_type is not None and self.is_integer_type(comparison_type):
+            self.normalize_integer(left.extra.get("type"))
+            self.normalize_integer(comparison_type)
         b.emit(str_reg(0, self.frame_reg, temporary))
         self.emit_expr(context, right)
+        if comparison_type is not None and self.is_integer_type(comparison_type):
+            self.normalize_integer(right.extra.get("type"))
+            self.normalize_integer(comparison_type)
         b.emit(ldr(1, self.frame_reg, temporary))
         context.release_temp()
 
@@ -3084,10 +4154,13 @@ class ScalarCompiler:
         elif op in {"==", "!=", "<", "<=", ">", ">="}:
             left_type = self.resolve_type(left.extra.get("type"))
             right_type = self.resolve_type(right.extra.get("type"))
-            unsigned = any(
-                typ is not None and (typ.signed is False or typ.kind in {"pointer", "array"})
-                for typ in (left_type, right_type)
-            )
+            if comparison_type is not None and self.is_integer_type(comparison_type):
+                unsigned = comparison_type.signed is False
+            else:
+                unsigned = any(
+                    typ is not None and (typ.signed is False or typ.kind in {"pointer", "array"})
+                    for typ in (left_type, right_type)
+                )
             conditions = ({"==": 0, "!=": 1, "<": 3, "<=": 9, ">": 8, ">=": 2}
                           if unsigned else
                           {"==": 0, "!=": 1, "<": 11, "<=": 13, ">": 12, ">=": 10})
@@ -3228,7 +4301,7 @@ class ScalarCompiler:
         context.release_temp(3)
 
     def emit_va_arg(self, context: FunctionContext, expression: Expr) -> None:
-        typ = self.resolve_type(expression.extra["type_name"])
+        typ = self.resolve_type(expression.extra.get("resolved_type_name", expression.extra["type_name"]))
         if typ is not None and typ.kind in {"struct", "union", "array"}:
             self.emit_aggregate_va_arg(context, expression, typ)
             return
@@ -3249,11 +4322,98 @@ class ScalarCompiler:
         b.emit(mov_reg(0, 1))
         context.release_temp(3)
 
+    def emit_atomic_rmw(self, context: FunctionContext, expression: Expr,
+                        name: str, target: Type, base: int) -> None:
+        b = self.builder
+        size = self.type_size(target)
+        operation = name.replace("__atomic_", "", 1)
+        returns_old = operation == "exchange_n"
+        if operation != "exchange_n":
+            if operation.startswith("fetch_"):
+                returns_old = True
+                operation = operation[6:]
+            elif operation.endswith("_fetch"):
+                operation = operation.removesuffix("_fetch")
+            else:
+                self.error(f"unsupported atomic operation '{name}'", expression)
+        b.emit(ldr(3, self.frame_reg, base))
+        if size == 4:
+            b.emit(load_w(1, self.frame_reg, base + 8))
+        else:
+            b.emit(ldr(1, self.frame_reg, base + 8))
+        retry = b.new_label("atomic_retry")
+        b.label(retry)
+        b.emit(ldaxr(0, 3, size))
+        if operation == "exchange_n":
+            b.emit(mov_reg(4, 1))
+        else:
+            b.emit(mov_reg(4, 0))
+            if operation == "add":
+                b.emit(add_reg(4, 4, 1))
+            elif operation == "sub":
+                b.emit(sub_reg(4, 4, 1))
+            elif operation == "or":
+                b.emit(or_reg(4, 4, 1))
+            elif operation == "xor":
+                b.emit(eor_reg(4, 4, 1))
+            elif operation == "and":
+                b.emit(and_reg(4, 4, 1))
+            elif operation == "nand":
+                b.emit(and_reg(4, 4, 1))
+                b.emit_many(load_immediate(1, -1))
+                b.emit(eor_reg(4, 4, 1))
+            else:
+                self.error(f"unsupported atomic operation '{name}'", expression)
+        b.emit(stlxr(2, 4, 3, size))
+        b.branch("cbnz", retry, register=2)
+        if not returns_old:
+            b.emit(mov_reg(0, 4))
+        self.normalize_integer(target)
+        context.release_temp(len(expression.children) - 1)
+
+    def emit_atomic_compare_exchange(self, context: FunctionContext, expression: Expr,
+                                     target: Type, base: int) -> None:
+        b = self.builder
+        size = self.type_size(target)
+        b.emit(ldr(3, self.frame_reg, base))
+        b.emit(ldr(5, self.frame_reg, base + 8))
+        if size == 4:
+            b.emit(load_w(4, self.frame_reg, base + 16))
+        else:
+            b.emit(ldr(4, self.frame_reg, base + 16))
+        self.emit_load_unit(1, 5, size)
+        retry = b.new_label("atomic_cas_retry")
+        retry_update = b.new_label("atomic_cas_retry_update")
+        mismatch = b.new_label("atomic_cas_mismatch")
+        end = b.new_label("atomic_cas_end")
+        b.label(retry)
+        b.emit(ldaxr(0, 3, size))
+        b.emit(cmp_reg(0, 1))
+        b.branch("cond", mismatch, condition=1)
+        b.emit(stlxr(2, 4, 3, size))
+        b.branch("cbnz", retry_update, register=2)
+        b.emit_many(load_immediate(0, 1))
+        b.branch("b", end)
+        b.label(retry_update)
+        # A failed exclusive store means another processor changed the object.
+        # Publish the observed value in *expected and retry the comparison.
+        self.emit_store_unit(0, 5, size)
+        b.emit(mov_reg(1, 0))
+        b.branch("b", retry)
+        b.label(mismatch)
+        self.emit_store_unit(0, 5, size)
+        b.emit_many(load_immediate(0, 0))
+        b.label(end)
+        context.release_temp(len(expression.children) - 1)
+
     def emit_atomic_builtin(self, context: FunctionContext, expression: Expr) -> None:
         from .checker import ATOMIC_INT_BUILTINS, ATOMIC_VALUE_BUILTINS, ATOMIC_VOID_BUILTINS
         b = self.builder
         name = expression.children[0].value
         args = expression.children[1:]
+        if name == "__sync_synchronize":
+            b.emit(0xD5033FBF)  # dmb sy
+            return
         if not args:
             self.error("atomic builtin requires an object argument", expression)
         base = context.alloc_temp(len(args))
@@ -3265,6 +4425,19 @@ class ScalarCompiler:
         if target is None:
             self.error("atomic builtin requires a scalar object", expression)
         ptr = base
+        atomic_name = name
+        if atomic_name == "__sync_lock_test_and_set":
+            atomic_name = "__atomic_exchange_n"
+        elif atomic_name.startswith("__sync_fetch_"):
+            atomic_name = atomic_name.replace("__sync_", "__atomic_", 1)
+        atomic_size = self.type_size(target)
+        if atomic_size in {4, 8}:
+            if atomic_name == "__atomic_compare_exchange_n":
+                self.emit_atomic_compare_exchange(context, expression, target, ptr)
+                return
+            if atomic_name in ATOMIC_VALUE_BUILTINS and atomic_name != "__atomic_load_n":
+                self.emit_atomic_rmw(context, expression, atomic_name, target, ptr)
+                return
         if name == "__atomic_store_n" and target.kind in {"struct", "union"}:
             destination = context.alloc_temp()
             source = context.alloc_temp()
@@ -3279,12 +4452,30 @@ class ScalarCompiler:
             return
         if target.kind in {"struct", "union", "array", "function"}:
             self.error("atomic builtin requires a scalar object", expression)
+        if name == "__sync_lock_release":
+            b.emit(ldr(0, self.frame_reg, ptr))
+            b.emit_many(load_immediate(1, 0))
+            if self.type_size(target) in {4, 8}:
+                b.emit(stlr(1, 0, self.type_size(target)))
+            else:
+                self.emit_store_type(target)
+            context.release_temp(len(args))
+            return
+        if name == "__sync_lock_test_and_set":
+            name = "__atomic_exchange_n"
+        elif name.startswith("__sync_fetch_"):
+            name = name.replace("__sync_", "__atomic_", 1)
         if name in ATOMIC_VOID_BUILTINS:
             if name == "__atomic_store_n":
                 b.emit(ldr(0, self.frame_reg, ptr))
                 b.emit(ldr(1, self.frame_reg, base + 8))
-                self.emit_store_type(target)
-            # Fences are no-ops in this single-threaded runtime model.
+                if self.type_size(target) in {4, 8}:
+                    b.emit(stlr(1, 0, self.type_size(target)))
+                else:
+                    self.emit_store_type(target)
+            elif name == "__atomic_thread_fence":
+                b.emit(0xD5033FBF)  # dmb sy
+            # Signal fences and relaxed operations need no hardware instruction.
             context.release_temp(len(args))
             return
         if name == "__atomic_is_lock_free":
@@ -3293,8 +4484,12 @@ class ScalarCompiler:
             return
         if name == "__atomic_load_n":
             b.emit(ldr(0, self.frame_reg, ptr))
-            self.emit_load_type(target)
-            self.normalize_integer(target)
+            if self.type_size(target) in {4, 8}:
+                b.emit(ldar(0, 0, self.type_size(target)))
+                self.normalize_integer(target)
+            else:
+                self.emit_load_type(target)
+                self.normalize_integer(target)
             context.release_temp(len(args))
             return
         if name == "__atomic_exchange_n":
@@ -3390,19 +4585,29 @@ class ScalarCompiler:
             self.emit_atomic_builtin(context, expression)
             return
         callee_type = self.resolve_type(callee.extra.get("type"))
-        direct = (
-            callee.kind == "name" and
-            (callee.value in self.functions or callee.value in self.external_declarations or
-             callee.value in self.atomic_stub_names) and
-            callee.value not in context.slots and callee.value not in context.static_symbols and
-            callee.value not in self.global_symbols
-        )
-        if not direct and callee.kind == "name" and callee.value not in context.slots and \
-                callee.value not in context.static_symbols and callee.value not in self.global_symbols and \
-                callee.value not in self.functions and callee.value not in self.external_declarations:
+        callee_symbol = callee.extra.get("symbol") if callee.kind == "name" else None
+        if callee_symbol is not None:
+            direct = callee.kind == "name" and callee_symbol.kind == "function"
+        else:
+            direct = (
+                callee.kind == "name" and
+                (callee.value in self.functions or callee.value in self.external_declarations or
+                 callee.value in self.atomic_stub_names) and
+                callee.value not in context.slots and callee.value not in context.static_symbols and
+                callee.value not in self.global_symbols
+            )
+        if not direct and callee.kind == "name" and callee_symbol is None and \
+                callee.value not in context.slots and callee.value not in context.static_symbols and \
+                callee.value not in self.global_symbols and callee.value not in self.functions and \
+                callee.value not in self.external_declarations:
             self.error(f"native backend has no declaration for external function '{callee.value}'", expression)
-        local_function = self.functions.get(callee.value) if direct else None
-        external_symbol = self.checker.scopes[0].get(callee.value) if self.checker is not None and direct else None
+        global_function = (callee_symbol is not None and self.checker is not None and
+                           self.checker.scopes[0].get(callee.value) is callee_symbol)
+        candidate_function = self.functions.get(callee.value) if direct else None
+        local_function = candidate_function if candidate_function is not None and \
+            (global_function or candidate_function.old_style) else None
+        external_symbol = callee_symbol if direct and callee_symbol is not None else (
+            self.checker.scopes[0].get(callee.value) if self.checker is not None and direct else None)
         expected_params = None
         return_type = None
         if local_function is not None:
@@ -3426,25 +4631,21 @@ class ScalarCompiler:
             function_type = callee_type.element
         variadic = bool(function_type is not None and function_type.variadic)
         named_count = len(expected_params or []) if variadic else len(args)
-        if len(args) > 32:
-            self.error("native backend currently supports at most 32 call arguments", expression)
         argument_offsets: list[int] = []
         argument_sizes: list[int] = []
         cursor = 0
         for index, arg in enumerate(args):
             expected_type = expected_params[index].type if expected_params is not None and index < len(expected_params) else arg.extra.get("type")
             resolved_expected = self.resolve_type(expected_type)
-            aggregate = (resolved_expected is not None and resolved_expected.kind in {"struct", "union"} and
-                         self.type_size(resolved_expected) in {8, 16})
+            aggregate = self.is_small_aggregate(resolved_expected)
             size = self.type_size(resolved_expected) if aggregate else 8
-            if aggregate and size not in {8, 16}:
-                self.error("native backend currently supports only 8- and 16-byte aggregate arguments", arg)
             size = self.align(max(size, 8), 8)
             argument_offsets.append(cursor)
             argument_sizes.append(size)
             cursor += size
         temporary_count = cursor // 8 + (0 if direct else 1) or 1
         temporary = context.alloc_temp(temporary_count)
+        extra_temp_count = 0
         argument_base = temporary if direct else temporary + 8
         b = self.builder
         if not direct:
@@ -3453,17 +4654,38 @@ class ScalarCompiler:
         for index, arg in enumerate(args):
             expected_type = expected_params[index].type if expected_params is not None and index < len(expected_params) else arg.extra.get("type")
             resolved_expected = self.resolve_type(expected_type)
-            aggregate = (resolved_expected is not None and resolved_expected.kind in {"struct", "union"} and
-                         self.type_size(resolved_expected) in {8, 16})
-            self.emit_expr(context, arg)
-            if aggregate:
-                # The expression produces an address for an aggregate value.
-                # Copy its raw eightbytes into this argument's temporary slots.
+            aggregate = self.is_small_aggregate(resolved_expected)
+            value_expression = arg
+            if aggregate and self.is_int128_type(resolved_expected) and not self.is_int128_type(arg.extra.get("type")):
+                value_expression = Expr("cast", resolved_expected, [arg],
+                                        extra={"resolved_type": resolved_expected, "type": resolved_expected},
+                                        line=arg.line, column=arg.column)
+            self.emit_expr(context, value_expression)
+            large_aggregate = resolved_expected is not None and resolved_expected.kind in {"struct", "union"} and \
+                self.type_size(resolved_expected) > 16
+            if large_aggregate:
+                # Darwin passes a large aggregate by reference, but the C
+                # parameter is still a by-value object.  Give the callee a
+                # private copy so assignments to it cannot mutate the caller's
+                # argument (for example limitrange's range64 input).
+                aggregate_size = self.type_size(resolved_expected)
+                storage_count = self.align(aggregate_size, 8) // 8
+                storage = context.alloc_temp(storage_count)
+                extra_temp_count += storage_count
+                b.emit(mov_reg(1, 0))
+                self.emit_address_offset(0, self.frame_reg, storage)
+                # The chunked copy advances its source and destination
+                # registers.  Preserve the original destination for the ABI
+                # pointer passed to the callee.
+                b.emit(mov_reg(5, 0))
+                self.emit_aggregate_copy_registers(1, 0, aggregate_size)
+                b.emit(mov_reg(0, 5))
                 b.emit(str_reg(0, self.frame_reg, argument_base + argument_offsets[index]))
-                b.emit(ldr(1, self.frame_reg, argument_base + argument_offsets[index]))
-                for chunk in range(self.type_size(resolved_expected) // 8):
-                    b.emit(ldr(2, 1, chunk * 8))
-                    b.emit(str_reg(2, self.frame_reg, argument_base + argument_offsets[index] + chunk * 8))
+            elif aggregate:
+                # The expression produces an address for an aggregate value.
+                self.emit_small_aggregate_argument(
+                    context, resolved_expected,
+                    argument_base + argument_offsets[index], argument_sizes[index])
             else:
                 optional = variadic and index >= named_count
                 arg_type = arg.extra.get("type")
@@ -3489,8 +4711,7 @@ class ScalarCompiler:
             optional = variadic and index >= named_count
             expected_type = expected_params[index].type if expected_params is not None and index < len(expected_params) else arg.extra.get("type")
             resolved_expected = self.resolve_type(expected_type)
-            aggregate = (resolved_expected is not None and resolved_expected.kind in {"struct", "union"} and
-                         self.type_size(resolved_expected) in {8, 16})
+            aggregate = self.is_small_aggregate(resolved_expected)
             promoted_float = optional and self.is_float_type(arg.extra.get("type"))
             float_arg = self.is_float_type(expected_type) and not optional and not aggregate
             large_aggregate = resolved_expected is not None and resolved_expected.kind in {"struct", "union"} and \
@@ -3554,11 +4775,13 @@ class ScalarCompiler:
             aggregate_size = self.type_size(aggregate_return)
             if aggregate_size <= 16:
                 b.emit(str_reg(0, self.frame_reg, context.aggregate_return_slot))
-                if aggregate_size == 16:
+                if aggregate_size > 8:
                     b.emit(str_reg(1, self.frame_reg, context.aggregate_return_slot + 8))
             self.emit_address_offset(0, self.frame_reg, context.aggregate_return_slot)
         if self.is_integer_type(return_type):
             self.normalize_integer(return_type)
+        if extra_temp_count:
+            context.release_temp(extra_temp_count)
         context.release_temp(temporary_count)
         if self.is_double_type(return_type):
             b.emit(fmov_x_from_d(0, 0))
@@ -3567,4 +4790,16 @@ class ScalarCompiler:
 
 
 def generate_scalar_native(program: Program, filename: str, include_start: bool) -> bytes:
-    return ScalarCompiler(program, filename).compile(include_start=include_start)
+    # Temporary slots are allocated while expressions are emitted, so the
+    # cheapest safe bound is the actual high-water mark rather than an AST-size
+    # estimate.  The probe uses the old estimate only for frame layout and is
+    # discarded; allowing it to exceed that layout does not affect the probe's
+    # allocation sequence.  The final pass gets a small amount of headroom.
+    probe = ScalarCompiler(program, filename, measure_temp=True)
+    probe.compile(include_start=include_start)
+    capacities = {
+        name: max(32, probe.temp_high_water.get(name, 0) + 4)
+        for name in probe.functions
+    }
+    return ScalarCompiler(program, filename, temp_capacities=capacities).compile(
+        include_start=include_start)

@@ -170,6 +170,29 @@ request.  The executable is written to `build/nginx/nginx`.
 targets/build_nginx.sh
 ```
 
+## PostgreSQL 18.7 — full ICU, readline, and zlib native build
+
+`targets/build_postgresql.sh` builds the official PostgreSQL 18.7 source with
+pycc and the system linker.  It enables ICU, GNU readline, and zlib rather than
+producing a reduced database.  The script verifies the source archive,
+compiles the external zlib objects with pycc, configures an out-of-tree build,
+installs a staged test tree, supplies arm64 runtime library paths, and runs the
+complete `parallel_schedule` regression suite.
+
+The default dependency locations are the official source beside this repository
+and Homebrew's arm64 readline/ICU installations.  Override them with
+`POSTGRESQL_DIR`, `READLINE_PREFIX`, `ICU_PREFIX`, `ZLIB_DIR`, or the build and
+install directory variables documented at the top of the script.
+
+```sh
+targets/build_postgresql.sh
+```
+
+The verified full build reports PostgreSQL 18.7 and passes all 235 tests in the
+upstream parallel regression schedule, including numeric/Ryu conversion,
+GEQO, text-search dictionaries, compression, subscriptions, and ICU-related
+paths.
+
 ## TCC conformance corpus
 
 TinyCC's test sources are used as external test data, not as a compiler
@@ -208,6 +231,8 @@ Native tests compile and run programs using only pycc and the standard linker.
 ## Project porting status
 
 `targets/PORTING.md` records the successful native cJSON, zlib, libpng, reduced
-libcurl/CLI, SQLite, and nginx build and test runs.  nginx uses a minimal
-non-TLS configuration and passes a loopback HTTP round trip; TLS, PCRE, and gzip
-support are not claimed for that target.
+libcurl/CLI, SQLite, nginx, and full PostgreSQL 18.7 build and test runs.  nginx
+uses a minimal non-TLS configuration and passes a loopback HTTP round trip;
+TLS, PCRE, and gzip support are not claimed for that target.  PostgreSQL is
+built with ICU, readline, and zlib enabled and passes all 235 upstream
+regression tests.

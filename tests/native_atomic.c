@@ -18,6 +18,16 @@ int main(void) {
     old = __atomic_fetch_nand(&value, 1, __ATOMIC_RELAXED);
     if (old != 5 || value != -2) return 6;
     if (__atomic_add_fetch(&value, 2, __ATOMIC_RELAXED) != 0) return 7;
+    value = 5;
+    old = __atomic_fetch_or(&value, 2, __ATOMIC_RELAXED);
+    if (old != 5 || value != 7) return 10;
+    long long value64 = 10;
+    long long expected64 = 10;
+    if (!__atomic_compare_exchange_n(&value64, &expected64, 20, 0,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return 11;
+    old = __atomic_fetch_or(&value64, 5, __ATOMIC_RELAXED);
+    if (old != 20 || value64 != 21) return 12;
+    if (__atomic_exchange_n(&value64, 7, __ATOMIC_RELAXED) != 21 || value64 != 7) return 13;
 
     struct Pair destination = {0, 0, 0, 0};
     struct Pair source = {1, 2, 3, 4};

@@ -191,6 +191,15 @@ class Optimizer:
         return value if INT_MIN <= value <= INT_MAX else None
 
     def expression(self, expression: Expr) -> Expr:
+        if expression.kind == "stmt_expr":
+            for index, child in enumerate(expression.children):
+                if isinstance(child, Declaration):
+                    self.declaration(child)
+                elif isinstance(child, Stmt):
+                    self.statement(child)
+                else:
+                    expression.children[index] = self.expression(child)
+            return expression
         expression.children = [self.expression(child) for child in expression.children]
         kind = expression.kind
         if kind == "unary":
